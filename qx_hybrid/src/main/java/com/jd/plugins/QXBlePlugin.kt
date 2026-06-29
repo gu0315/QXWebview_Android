@@ -1,18 +1,24 @@
 import android.Manifest
 import android.app.Activity
 import android.bluetooth.BluetoothAdapter
+import android.bluetooth.BluetoothManager
+import android.bluetooth.BluetoothProfile
 import android.bluetooth.BluetoothGatt
 import android.bluetooth.BluetoothGattCharacteristic
 import android.bluetooth.BluetoothGattDescriptor
 import android.bluetooth.BluetoothGattService
+import android.bluetooth.le.ScanFilter
 import android.content.Intent
+import android.content.Context
 import android.content.pm.PackageManager
 import android.os.Build
-import android.util.Base64
+import android.os.ParcelUuid
 import android.util.Log
 import android.widget.Toast
+import androidx.annotation.RequiresApi
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
+import androidx.core.content.edit
 import cn.com.heaton.blelibrary.ble.Ble
 import cn.com.heaton.blelibrary.ble.BleRequestImpl
 import cn.com.heaton.blelibrary.ble.Options
@@ -22,38 +28,106 @@ import cn.com.heaton.blelibrary.ble.callback.BleScanCallback
 import cn.com.heaton.blelibrary.ble.callback.BleWriteCallback
 import cn.com.heaton.blelibrary.ble.model.BleDevice
 import cn.com.heaton.blelibrary.ble.utils.ByteUtils
+import cn.com.heaton.blelibrary.ble.utils.UuidUtils
 import com.jd.hybrid.JDWebView
 import com.jd.jdbridge.base.IBridgeCallback
 import com.jd.jdbridge.base.IBridgePlugin
 import com.jd.jdbridge.base.IBridgeWebView
 import com.jd.jdbridge.base.callJS
 import com.jd.plugins.ClosureRegistry
+import com.jd.plugins.QXBLEventType
+import com.jd.plugins.QXBleErrorCode
+import com.jd.plugins.QXBleUtils
+import com.jd.plugins.QXBridgeError
+import com.jd.plugins.utils.BleDataParser
 import org.json.JSONArray
 import org.json.JSONObject
 import java.lang.ref.WeakReference
-import java.util.Locale
 import java.util.UUID
 
+/**
+ * 蓝牙桥接插件核心类
+ *
+ * 功能概述：
+ * - 作为JS与Native的桥接层，提供完整的BLE操作能力
+ * - 支持蓝牙设备扫描、连接、服务发现、特征读写、通知订阅等核心功能
+ * - 确保跨平台一致性
+ *
+ * 架构设计：
+ * - 基于Android-BLE库封装底层蓝牙操作
+ * - 使用反射机制访问BluetoothGatt实例，实现高级功能
+ * - 采用事件驱动模型，通过WebView回调通知JS层
+ *
+ * 线程安全：
+ * - 所有蓝牙操作在主线程执行
+ * - 使用WeakReference避免Activity内存泄漏
+ *
+ * 作者：顾钱想
+ * 日期：2025/01/23
+ * 版本：1.0.0
+ */
 class QXBlePlugin : IBridgePlugin {
 
-    // 插件名称
-    public val NAME = "QXBlePlugin"
-    // 请求码
+    // ==================== 常量定义 ====================
+
+    /** 插件名称，用于日志标记和JS调用标识 */
+    val NAME = "QXBlePlugin"
+
+    /** 蓝牙权限请求码 */
     private val REQUEST_CODE_BLE_PERMISSIONS: Int = 1001
+
+    /** 蓝牙开启请求码 */
     private val REQUEST_ENABLE_BT = 0x101
-    // 蓝牙实例
+
+    /** 蓝牙权限状态缓存 */
+    private val BLE_PERMISSION_PREFS = "qx_ble_permissions"
+    private val KEY_BLE_PERMISSION_REQUESTED = "ble_permission_requested"
+    private val INIT_RETRY_DELAY_MS = 250L
+    private val CONNECT_RETRY_DELAY_MS = 400L
+    private val SYSTEM_KNOWN_CONNECT_SCAN_TIMEOUT_MS = 8000L
+
+
+    /**
+     * Android-BLE库实例，负责底层蓝牙操作
+     * 生命周期：从openBluetoothAdapter初始化，到closeBluetoothAdapter释放
+     */
     private var ble: Ble<BleDevice>? = null
+
+    /**
+     * 当前Activity弱引用，避免内存泄漏
+     * 用于权限请求、蓝牙开启等需要Activity上下文的操作
+     */
     private var currentActivity: WeakReference<Activity>? = null
+
+    // ==================== 设备管理 ====================
+
+    /**
+     * 已扫描到的设备列表（简化版）
+     * 仅存储BleDevice对象，用于快速查找和连接
+     */
     private val scannedDevices = mutableListOf<BleDevice>()
 
-    
-    // 扩展的设备信息存储
+
+    /**
+     * 蓝牙设备扩展信息数据类
+     *
+     * 用途：存储扫描过程中获取的完整设备信息，包括RSSI、广播数据等
+     *
+     * @property device BLE设备对象
+     * @property rssi 信号强度（Received Signal Strength Indicator）
+     * @property scanRecord 原始广播数据（包含厂商数据、服务UUID等）
+     * @property timestamp 扫描时间戳，用于设备去重和排序
+     */
     private data class BluetoothDeviceInfo(
         val device: BleDevice,
         val rssi: Int,
         val scanRecord: ByteArray?,
         val timestamp: Long = System.currentTimeMillis()
     ) {
+        /**
+         * 重写equals方法，确保设备去重逻辑正确
+         * 注意：比较所有字段，包括RSSI和时间戳
+         */
         override fun equals(other: Any?): Boolean {
             if (this === other) return true
             if (javaClass != other?.javaClass) return false
@@ -65,6 +139,9 @@ class QXBlePlugin : IBridgePlugin {
             return true
         }
 
+        /**
+         * 重写hashCode方法，与equals保持一致
+         */
         override fun hashCode(): Int {
             var result = rssi
             result = 31 * result + timestamp.hashCode()
@@ -74,53 +151,22 @@ class QXBlePlugin : IBridgePlugin {
         }
     }
 
+    /**
+     * 已扫描到的设备完整信息列表
+     * 用于getBluetoothDevices接口返回详细设备信息
+     */
     private val scannedDevicesInfo = mutableListOf<BluetoothDeviceInfo>()
 
-    // 事件类型枚举（对齐iOS）
-    enum class QXBLEventType(val value: String) {
-        ON_BLUETOOTH_DEVICE_FOUND("onBluetoothDeviceFound"),
-        ON_BLE_CONNECTION_STATE_CHANGE("onBLEConnectionStateChange"),
-        ON_BLE_CHARACTERISTIC_VALUE_CHANGE("onBLECharacteristicValueChange"),
-        ON_BLE_NOTIFICATION_STATE_CHANGE("onBLENotificationStateChange"),
-        ON_BLE_WRITE_CHARACTERISTIC_VALUE_RESULT("onBLEWriteCharacteristicValueResult");
-        val prefix: String get() = this.value
-    }
+    private data class SystemBluetoothDeviceInfo(
+        val deviceId: String,
+        val name: String,
+        val rssi: Int = 0,
+        val isSystemConnected: Boolean = false,
+        val isBonded: Boolean = false
+    )
 
-    // 错误码枚举（对齐uni-app标准）
-    enum class QXBleErrorCode(val code: Int, val message: String) {
-        SUCCESS(0, "ok"),
-        NOT_INIT(10000, "not init"),
-        NOT_AVAILABLE(10001, "not available"),
-        NO_DEVICE(10002, "no device"),
-        CONNECTION_FAIL(10003, "connection fail"),
-        NO_SERVICE(10004, "no service"),
-        NO_CHARACTERISTIC(10005, "no characteristic"),
-        NO_CONNECTION(10006, "no connection"),
-        PROPERTY_NOT_SUPPORT(10007, "property not support"),
-        SYSTEM_ERROR(10008, "system error"),
-        SYSTEM_NOT_SUPPORT(10009, "system not support"),
-        ALREADY_CONNECT(10010, "already connect"),
-        NEED_PIN(10011, "need pin"),
-        OPERATE_TIME_OUT(10012, "operate time out"),
-        INVALID_DATA(10013, "invalid_data"),
+    private val systemKnownDevicesInfo = mutableListOf<SystemBluetoothDeviceInfo>()
 
-        BLUETOOTH_NOT_OPEN(-1, "蓝牙未开启"),
-        PERMISSION_DENIED(-2, "蓝牙权限被拒绝，请前往设置开启"),
-        DEVICE_NOT_FOUND(-3, "未找到指定设备"),
-        CONNECT_TIMEOUT(-4, "设备连接超时"),
-        CHARACTERISTIC_NOT_FOUND(-5, "未找到指定特征"),
-        WRITE_NOT_SUPPORTED(-6, "特征不支持写入"),
-        PERMISSION_NOT_DETERMINED(-7, "蓝牙权限未授权，请先授权"),
-        SCAN_NOT_AVAILABLE(-8, "当前无法扫描蓝牙设备"),
-        PERIPHERAL_NIL(-9, "蓝牙外设对象为空"),
-        UNKNOWN_ERROR(-99, "未知错误");
-
-        companion object {
-            fun fromCode(code: Int): QXBleErrorCode {
-                return entries.find { it.code == code } ?: UNKNOWN_ERROR
-            }
-        }
-    }
 
     override fun execute(
         webView: IBridgeWebView?,
@@ -128,6 +174,7 @@ class QXBlePlugin : IBridgePlugin {
         params: String?,
         callback: IBridgeCallback?
     ): Boolean {
+        // 获取Activity上下文并保存为弱引用
         val activity = (webView as? JDWebView)?.context as? Activity
         currentActivity = activity?.let { WeakReference(it) }
         Log.d(NAME, "execute $method")
@@ -140,7 +187,15 @@ class QXBlePlugin : IBridgePlugin {
             }
             // 开始扫描蓝牙设备
             "startBluetoothDevicesDiscovery" -> {
-                startBleScan(webView, callback)
+                params?.let {
+                    try {
+                        val json = JSONObject(it)
+                        startBleScan(json, webView, callback)
+                    } catch (e: Exception) {
+                        callback?.onError(QXBridgeError.invalidParams("参数解析失败: ${e.message}"))
+                    }
+                }
+
                 true
             }
             // 停止扫描蓝牙设备
@@ -156,7 +211,7 @@ class QXBlePlugin : IBridgePlugin {
                         val deviceId = json.getString("deviceId")
                         connectBle(it, webView, callback)
                     } catch (e: Exception) {
-                        callback?.onError("参数解析失败: ${e.message}")
+                        callback?.onError(QXBridgeError.invalidParams("参数解析失败: ${e.message}"))
                     }
                 }
                 true
@@ -177,7 +232,7 @@ class QXBlePlugin : IBridgePlugin {
                             getBLEDeviceServices(it, callback)
                         }
                     } catch (e: Exception) {
-                        callback?.onError("参数解析失败: ${e.message}")
+                        callback?.onError(QXBridgeError.invalidParams("参数解析失败: ${e.message}"))
                     }
                 }
                 true
@@ -198,7 +253,7 @@ class QXBlePlugin : IBridgePlugin {
                             getDeviceCharacteristics(it, callback)
                         }
                     } catch (e: Exception) {
-                        callback?.onError("参数解析失败: ${e.message}")
+                        callback?.onError(QXBridgeError.invalidParams("参数解析失败: ${e.message}"))
                     }
                 }
                 true
@@ -209,7 +264,7 @@ class QXBlePlugin : IBridgePlugin {
                     try {
                         disconnectBle(it, callback)
                     } catch (e: Exception) {
-                        callback?.onError("参数解析失败: ${e.message}")
+                        callback?.onError(QXBridgeError.invalidParams("参数解析失败: ${e.message}"))
                     }
                 }
                 true
@@ -220,7 +275,21 @@ class QXBlePlugin : IBridgePlugin {
                     try {
                         sendBleData(it, callback)
                     } catch (e: Exception) {
-                        callback?.onError("参数解析失败: ${e.message}")
+                        callback?.onError(QXBridgeError.invalidParams("参数解析失败: ${e.message}"))
+                    }
+                }
+                true
+            }
+            // 请求更大的MTU
+            "requestBLEMtu" -> {
+                params?.let {
+                    try {
+                        val json = JSONObject(it)
+                        val deviceId = json.getString("deviceId")
+                        val mtu = json.optInt("mtu", 255)
+                        requestMtu(deviceId, mtu, callback)
+                    } catch (e: Exception) {
+                        callback?.onError(QXBridgeError.invalidParams("参数解析失败: ${e.message}"))
                     }
                 }
                 true
@@ -231,9 +300,19 @@ class QXBlePlugin : IBridgePlugin {
                     try {
                         notifyBLECharacteristicValueChange(it, callback, webView)
                     } catch (e: Exception) {
-                        callback?.onError("参数解析失败: ${e.message}")
+                        callback?.onError(QXBridgeError.invalidParams("参数解析失败: ${e.message}"))
                     }
                 }
+                true
+            }
+            // 请求蓝牙权限
+            "requestBluetoothPermission" -> {
+                requestBluetoothPermission(callback)
+                true
+            }
+            // 检查蓝牙权限状态
+            "checkBluetoothPermission" -> {
+                checkBluetoothPermission(callback)
                 true
             }
             // 关闭蓝牙适配器
@@ -255,25 +334,32 @@ class QXBlePlugin : IBridgePlugin {
         }
     }
 
-    /**
-     * 初始化蓝牙
-     */
-    private fun initBle(callback: IBridgeCallback?) {
+    private fun initBle(callback: IBridgeCallback?, allowRetry: Boolean = true) {
         val activity = currentActivity?.get() ?: run {
             sendFailCallback(callback, QXBleErrorCode.PERIPHERAL_NIL, "当前Activity为空")
             return
         }
         if (checkBlePermissions(activity)) {
-            // 0000FF00-0000-1000-8000-00805F9B34FB
+            if (ble != null) {
+                sendSuccessCallback(callback, null, "蓝牙已初始化")
+                checkBluetoothEnable(activity)
+                return
+            }
+            // 配置蓝牙参数
             val options = Options().apply {
-                logBleEnable = true
-                throwBleException = true
-                autoConnect = false
-                connectFailedRetryCount = 10
-                connectTimeout = 10000L
-                scanPeriod = 12000L
+                logBleEnable = true                    // 开启日志输出，便于调试
+                throwBleException = true               // 抛出异常而非静默失败
+                autoConnect = false                    // 禁用自动重连（由上层控制）
+                connectFailedRetryCount = 10           // 连接失败重试次数
+                connectTimeout = 10000L                // 连接超时时间（10秒）
+                scanPeriod = 12000L                    // 扫描周期（12秒）
+                /*if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
+                    scanFilter = buildScanFilter()
+                }*/
+                // 默认服务UUID（可被具体操作覆盖）
                 uuidService = UUID.fromString("0000ff00-0000-1000-8000-00805f9b34fb")
                 uuidWriteCha = UUID.fromString("0000ff01-0000-1000-8000-00805f9b34fb")
+                uuidNotifyCha = UUID.fromString("0000ff02-0000-1000-8000-00805f9b34fb")
             }
             ble = Ble.create(activity.applicationContext, options, object : Ble.InitCallback {
                 override fun success() {
@@ -281,40 +367,83 @@ class QXBlePlugin : IBridgePlugin {
                     checkBluetoothEnable(activity)
                 }
                 override fun failed(failedCode: Int) {
-                    sendFailCallback(callback, QXBleErrorCode.UNKNOWN_ERROR, "蓝牙初始化失败: $failedCode")
+                    Log.w(NAME, "蓝牙初始化失败 failedCode=$failedCode, allowRetry=$allowRetry")
+                    if (failedCode == 2001) {
+                        ble = Ble.getInstance()
+                        sendSuccessCallback(callback, null, "蓝牙已初始化")
+                        checkBluetoothEnable(activity)
+                        return
+                    }
+                    if (allowRetry && failedCode != 2005) {
+                        runCatching { ble?.released() }
+                        ble = null
+                        android.os.Handler(android.os.Looper.getMainLooper()).postDelayed({
+                            initBle(callback, allowRetry = false)
+                        }, INIT_RETRY_DELAY_MS)
+                        return
+                    }
+                    val message = when (failedCode) {
+                        2005 -> "设备不支持BLE"
+                        2007 -> "蓝牙适配器不可用，请确认系统蓝牙已开启"
+                        else -> "蓝牙初始化失败: $failedCode"
+                    }
+                    sendFailCallback(callback, QXBleErrorCode.UNKNOWN_ERROR, message)
                 }
             })
         } else {
-            requestBlePermissions(activity, callback)
-            Toast.makeText(activity, "请授予APP蓝牙权限", Toast.LENGTH_SHORT).show()
+            val hasRequestedBefore = hasRequestedBlePermissions(activity)
+            if (hasRequestedBefore) {
+                sendBluetoothPermissionDenied(
+                    callback,
+                    "蓝牙权限被拒绝，请前往设置开启",
+                    getBlePermissions().toList()
+                )
+            } else {
+                requestBlePermissions(activity, callback, initAfterGranted = true)
+                Toast.makeText(activity, "请授予APP蓝牙权限", Toast.LENGTH_SHORT).show()
+            }
         }
     }
-    /**
-     * 开始扫描
-     */
-    private fun startBleScan(webView: IBridgeWebView?, callback: IBridgeCallback?) {
+
+    @RequiresApi(Build.VERSION_CODES.LOLLIPOP)
+    private fun buildScanFilter(): ScanFilter {
+        return ScanFilter.Builder().apply {
+            setServiceUuid(ParcelUuid.fromString(UuidUtils.uuid16To128("180A")))
+        }.build()
+    }
+
+    private fun startBleScan(jsonParams: JSONObject, webView: IBridgeWebView?, callback: IBridgeCallback?) {
         val bleInstance = ble ?: run {
             sendFailCallback(callback, QXBleErrorCode.PERIPHERAL_NIL, "蓝牙未初始化")
             return
         }
+        // 清空之前的扫描结果，确保每次扫描都是全新的
         scannedDevices.clear()
         scannedDevicesInfo.clear()
+        systemKnownDevicesInfo.clear()
+        includeSystemKnownDevices(bleInstance, webView)
         bleInstance.startScan(object : BleScanCallback<BleDevice>() {
+            /**
+             * 扫描到设备回调
+             *
+             * @param device 扫描到的BLE设备
+             * @param rssi 信号强度（负数，越接近0信号越强）
+             * @param scanRecord 原始广播数据
+             */
             override fun onLeScan(device: BleDevice, rssi: Int, scanRecord: ByteArray?) {
+                // 设备去重：根据MAC地址判断是否已存在
                 if (!scannedDevices.any { d -> d.bleAddress == device.bleAddress }) {
                     scannedDevices.add(device)
                     scannedDevicesInfo.add(BluetoothDeviceInfo(device, rssi, scanRecord))
-                    // 发送设备发现事件
+
+                    // 发送设备发现事件到JS
                     sendBleEvent(
                         webView,
                         QXBLEventType.ON_BLUETOOTH_DEVICE_FOUND,
                         JSONObject().apply {
-                            put("name", device.bleName ?: "")
-                            put("RSSI", rssi)
-                            put("rssi", rssi)
-                            put("deviceId", device.bleAddress)
-                            put("advertisData", scanRecord?.let { android.util.Base64.encodeToString(it, android.util.Base64.NO_WRAP) } ?: "")
-                            put("localName", device.bleName ?: "")
+                            put("name", device.bleName ?: "")      // 设备名称（可能为空）
+                            put("RSSI", rssi)                      // 信号强度
+                            put("deviceId", device.bleAddress)     // MAC地址（Android唯一标识）
                         }
                     )
                 }
@@ -336,7 +465,77 @@ class QXBlePlugin : IBridgePlugin {
                 )
             }
         })
-        sendSuccessCallback(callback, null, "开始扫描蓝牙设备")
+        callback?.onSuccess(JSONObject().apply { put("errMsg", "startBluetoothDevicesDiscovery:ok") })
+    }
+
+    private fun includeSystemKnownDevices(bleInstance: Ble<BleDevice>, webView: IBridgeWebView?) {
+        val activity = currentActivity?.get() ?: return
+        val bluetoothManager = activity.getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager ?: return
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
+            ActivityCompat.checkSelfPermission(activity, Manifest.permission.BLUETOOTH_CONNECT) != PackageManager.PERMISSION_GRANTED
+        ) {
+            return
+        }
+
+        fun appendDevice(bluetoothDevice: android.bluetooth.BluetoothDevice, isSystemConnected: Boolean, isBonded: Boolean) {
+            val deviceId = bluetoothDevice.address ?: return
+            val deviceName = runCatching { bluetoothDevice.name }.getOrNull().orEmpty()
+            val bleDevice = bleInstance.getBleDevice(bluetoothDevice)
+            if (isSystemConnected && bleDevice != null && scannedDevices.none { it.bleAddress == deviceId }) {
+                scannedDevices.add(bleDevice)
+                scannedDevicesInfo.add(BluetoothDeviceInfo(bleDevice, 0, null))
+            }
+
+            val knownDevice = SystemBluetoothDeviceInfo(
+                deviceId = deviceId,
+                name = bleDevice?.bleName ?: deviceName,
+                isSystemConnected = isSystemConnected,
+                isBonded = isBonded
+            )
+            val knownIndex = systemKnownDevicesInfo.indexOfFirst { it.deviceId == deviceId }
+            val previousKnownDevice = systemKnownDevicesInfo.getOrNull(knownIndex)
+            if (knownIndex >= 0) {
+                systemKnownDevicesInfo[knownIndex] = previousKnownDevice!!.copy(
+                    name = knownDevice.name.ifBlank { previousKnownDevice.name },
+                    isSystemConnected = previousKnownDevice.isSystemConnected || knownDevice.isSystemConnected,
+                    isBonded = previousKnownDevice.isBonded || knownDevice.isBonded
+                )
+            } else {
+                systemKnownDevicesInfo.add(knownDevice)
+            }
+
+            val mergedKnownDevice = systemKnownDevicesInfo.first { it.deviceId == deviceId }
+            if (!mergedKnownDevice.isSystemConnected && mergedKnownDevice.isBonded) {
+                Log.d(NAME, "跳过仅系统已配对但未GATT连接的设备展示：$deviceId")
+                return
+            }
+            if (previousKnownDevice?.isSystemConnected == true) {
+                return
+            }
+            sendBleEvent(
+                webView,
+                QXBLEventType.ON_BLUETOOTH_DEVICE_FOUND,
+                JSONObject().apply {
+                    put("name", mergedKnownDevice.name)
+                    put("RSSI", mergedKnownDevice.rssi)
+                    put("deviceId", mergedKnownDevice.deviceId)
+                    put("isSystemConnected", mergedKnownDevice.isSystemConnected)
+                    put("isBonded", mergedKnownDevice.isBonded)
+                }
+            )
+        }
+
+        runCatching {
+            bluetoothManager.getConnectedDevices(BluetoothProfile.GATT)
+        }.getOrDefault(emptyList()).forEach { bluetoothDevice ->
+            appendDevice(bluetoothDevice, isSystemConnected = true, isBonded = bluetoothDevice.bondState == android.bluetooth.BluetoothDevice.BOND_BONDED)
+        }
+
+        runCatching {
+            BluetoothAdapter.getDefaultAdapter()?.bondedDevices.orEmpty()
+        }.getOrDefault(emptySet()).forEach { bluetoothDevice ->
+            appendDevice(bluetoothDevice, isSystemConnected = false, isBonded = true)
+        }
     }
 
     /**
@@ -353,46 +552,175 @@ class QXBlePlugin : IBridgePlugin {
     private fun connectBle(params: String, webView: IBridgeWebView?, callback: IBridgeCallback?) {
         val json = JSONObject(params)
         val deviceId = json.getString("deviceId")
-        val device = scannedDevices.firstOrNull { it.bleAddress == deviceId } ?: run {
-            sendFailCallback(callback, QXBleErrorCode.DEVICE_NOT_FOUND, "未扫描到该设备（MAC：$deviceId）")
+        val activity = currentActivity?.get() ?: run {
+            sendFailCallback(callback, QXBleErrorCode.PERIPHERAL_NIL, "当前Activity为空")
+            return
+        }
+        val bluetoothAdapter = BluetoothAdapter.getDefaultAdapter()
+        if (bluetoothAdapter == null || !bluetoothAdapter.isEnabled) {
+            sendFailCallback(callback, QXBleErrorCode.NOT_AVAILABLE, "系统蓝牙未开启")
+            checkBluetoothEnable(activity)
             return
         }
 
-        ble?.connect(device, object : BleConnectCallback<BleDevice>() {
-            override fun onServicesDiscovered(device: BleDevice, gatt: BluetoothGatt) {
-                super.onServicesDiscovered(device, gatt)
+        val device = scannedDevices.firstOrNull { it.bleAddress == deviceId }
+            ?: ble?.getBleDevice(deviceId)
+        val systemKnownDevice = systemKnownDevicesInfo.firstOrNull { it.deviceId == deviceId }
+        val requiresLiveScanBeforeConnect =
+            systemKnownDevice?.isBonded == true &&
+                !systemKnownDevice.isSystemConnected &&
+                scannedDevices.none { it.bleAddress == deviceId }
+
+        val connectedDevice = ble?.connectedDevices?.firstOrNull { it.bleAddress == deviceId }
+        if (connectedDevice?.isConnected == true) {
+            sendSuccessCallback(
+                callback,
+                JSONObject().apply {
+                    put("deviceId", connectedDevice.bleAddress)
+                    put("name", connectedDevice.bleName ?: "未知设备")
+                },
+                "设备已连接"
+            )
+            return
+        }
+
+        ble?.stopScan()
+
+        fun clearStaleConnection(address: String, targetDevice: BleDevice?) {
+            targetDevice?.let {
+                runCatching { ble?.disconnect(targetDevice) }
             }
-            override fun onConnectionChanged(device: BleDevice) {
-                /* TODO gu 有 bug */
-                /*sendBleEvent(
-                    webView,
-                    QXBLEventType.ON_BLE_CONNECTION_STATE_CHANGE,
-                    JSONObject().apply {
-                        put("isConnecting", device.isConnecting)
-                        put("isConnected", device.isConnected)
-                        put("deviceId", device.bleAddress)
+            runCatching { getBluetoothGatt(address)?.close() }
+            runCatching { ble?.refreshDeviceCache(address) }
+        }
+
+        fun doConnect(targetDevice: BleDevice?, attempt: Int) {
+            val connectCallback = object : BleConnectCallback<BleDevice>() {
+                override fun onServicesDiscovered(device: BleDevice, gatt: BluetoothGatt) {
+                    super.onServicesDiscovered(device, gatt)
+                }
+                override fun onConnectionChanged(device: BleDevice) {
+                    sendBleEvent(
+                        webView,
+                        QXBLEventType.ON_BLE_CONNECTION_STATE_CHANGE,
+                        JSONObject().apply {
+                            put("isConnected", device.isConnected)
+                            put("deviceId", device.bleAddress)
+                            put("name", device.bleName)
+                        }
+                    )
+                }
+
+                override fun onConnectFailed(device: BleDevice, errorCode: Int) {
+                    Log.w(NAME, "连接失败 attempt=$attempt, errorCode=$errorCode, deviceId=${device.bleAddress}")
+                    if (attempt < 2) {
+                        clearStaleConnection(device.bleAddress, device)
+                        android.os.Handler(android.os.Looper.getMainLooper()).postDelayed({
+                            doConnect(device, attempt + 1)
+                        }, CONNECT_RETRY_DELAY_MS)
+                        return
                     }
-                )*/
+                    sendFailCallback(callback, QXBleErrorCode.CONNECT_TIMEOUT, "连接失败: $errorCode")
+                }
+
+                override fun onReady(device: BleDevice) {
+                    super.onReady(device)
+                    sendSuccessCallback(
+                        callback,
+                        JSONObject().apply {
+                            put("deviceId", device.bleAddress)
+                            put("name", device.bleName ?: "未知设备")
+                        },
+                        "设备连接成功"
+                    )
+                    Log.d(NAME, "设备连接成功")
+                }
+            }
+            if (targetDevice != null) {
+                ble?.connect(targetDevice, connectCallback)
+            } else {
+                Log.d(NAME, "扫描列表未命中，尝试通过MAC地址直连设备：$deviceId")
+                ble?.connect(deviceId, connectCallback)
+            }
+        }
+
+        fun connectResolvedDevice(targetDevice: BleDevice?) {
+            clearStaleConnection(deviceId, targetDevice)
+            doConnect(targetDevice, 1)
+        }
+
+        if (requiresLiveScanBeforeConnect) {
+            scanLiveDeviceBeforeConnect(deviceId, callback) { liveDevice ->
+                connectResolvedDevice(liveDevice)
+            }
+            return
+        }
+
+        connectResolvedDevice(device)
+    }
+
+    private fun scanLiveDeviceBeforeConnect(
+        deviceId: String,
+        callback: IBridgeCallback?,
+        onFound: (BleDevice) -> Unit
+    ) {
+        val bleInstance = ble ?: run {
+            sendFailCallback(callback, QXBleErrorCode.PERIPHERAL_NIL, "蓝牙未初始化")
+            return
+        }
+        var finished = false
+        val handler = android.os.Handler(android.os.Looper.getMainLooper())
+        lateinit var timeoutRunnable: Runnable
+        lateinit var scanCallback: BleScanCallback<BleDevice>
+
+        fun finishWithDevice(device: BleDevice) {
+            if (finished) return
+            finished = true
+            handler.removeCallbacks(timeoutRunnable)
+            runCatching { bleInstance.stopScan() }
+            if (scannedDevices.none { it.bleAddress == device.bleAddress }) {
+                scannedDevices.add(device)
+                scannedDevicesInfo.add(BluetoothDeviceInfo(device, 0, null))
+            }
+            Log.d(NAME, "系统已知设备实时扫描命中，准备连接：$deviceId")
+            onFound(device)
+        }
+
+        fun finishWithTimeout() {
+            if (finished) return
+            finished = true
+            runCatching { bleInstance.stopScan() }
+            sendFailCallback(
+                callback,
+                QXBleErrorCode.CONNECT_TIMEOUT,
+                "设备当前未广播或不可连接，请确认设备未被系统蓝牙占用后重试"
+            )
+        }
+
+        timeoutRunnable = Runnable { finishWithTimeout() }
+        scanCallback = object : BleScanCallback<BleDevice>() {
+            override fun onLeScan(device: BleDevice, rssi: Int, scanRecord: ByteArray?) {
+                if (device.bleAddress == deviceId) {
+                    finishWithDevice(device)
+                }
             }
 
-            override fun onConnectFailed(device: BleDevice, errorCode: Int) {
-                sendFailCallback(callback, QXBleErrorCode.CONNECT_TIMEOUT, "连接失败: $errorCode")
+            override fun onScanFailed(errorCode: Int) {
+                if (finished) return
+                finished = true
+                handler.removeCallbacks(timeoutRunnable)
+                runCatching { bleInstance.stopScan() }
+                sendFailCallback(callback, QXBleErrorCode.SCAN_NOT_AVAILABLE, "连接前扫描失败: $errorCode")
             }
+        }
 
-            override fun onReady(device: BleDevice) {
-                super.onReady(device)
-                sendSuccessCallback(
-                    callback,
-                    JSONObject().apply { put("deviceId", device.bleAddress) },
-                    "设备连接成功"
-                )
-                Log.d(NAME, "设备连接成功")
-            }
-        })
+        Log.d(NAME, "系统已知设备连接前先扫描实时广播：$deviceId")
+        bleInstance.startScan(scanCallback, SYSTEM_KNOWN_CONNECT_SCAN_TIMEOUT_MS)
+        handler.postDelayed(timeoutRunnable, SYSTEM_KNOWN_CONNECT_SCAN_TIMEOUT_MS + 500L)
     }
 
     /**
-     * 获取BLE设备的所有服务（对齐iOS的getBLEDeviceServices逻辑）
+     * 获取BLE设备的所有服务
      * @param params JSON参数：{"deviceId":"设备MAC地址"}
      */
     private fun getBLEDeviceServices(params: String, callback: IBridgeCallback?) {
@@ -459,32 +787,23 @@ class QXBlePlugin : IBridgePlugin {
      * 服务发现后（主动/被动），格式化并返回服务数据
      */
     private fun getServicesAfterDiscovery(gatt: BluetoothGatt, deviceId: String, callback: IBridgeCallback?) {
+        // 格式化服务数据
         val servicesArray = JSONArray()
         gatt.services.forEach { service ->
             val serviceJson = JSONObject().apply {
                 put("serviceId", service.uuid.toString())
-                val characteristicsArray = JSONArray()
-                service.characteristics.forEach { characteristic ->
-                    val properties = formatCharacteristicProperties(characteristic.properties)
-                    val charJson = JSONObject().apply {
-                        put("characteristicId", characteristic.uuid.toString())
-                        put("properties", properties)
-                    }
-                    characteristicsArray.put(charJson)
-                }
-                put("characteristics", characteristicsArray)
+                put("isPrimary", service.type == BluetoothGattService.SERVICE_TYPE_PRIMARY)
             }
             servicesArray.put(serviceJson)
         }
+
         val resultData = JSONObject().apply {
-            put("deviceId", deviceId)
             put("services", servicesArray)
-            put("serviceCount", gatt.services.size)
         }
         sendSuccessCallback(
             callback,
             resultData,
-            "获取设备[$deviceId]服务成功，共${gatt.services.size}个服务"
+            "发现服务成功，共${gatt.services.size}个服务"
         )
         // Log.d(NAME, resultData.toString(2))
     }
@@ -513,13 +832,14 @@ class QXBlePlugin : IBridgePlugin {
                 sendFailCallback(callback, QXBleErrorCode.PERIPHERAL_NIL, "Gatt实例为空")
                 return
             }
+            // 格式化特征数据
             val characteristicsJson = formatGattCharacteristics(gatt.services)
             sendSuccessCallback(
                 callback,
                 JSONObject().apply {
                     put("characteristics", characteristicsJson)
                 },
-                "获取设备特征成功，共${characteristicsJson.length()}个特征"
+                "获取特征成功，共${characteristicsJson.length()}个特征"
             )
         } catch (e: Exception) {
             sendFailCallback(callback, QXBleErrorCode.UNKNOWN_ERROR, "异常：${e.message}")
@@ -541,134 +861,75 @@ class QXBlePlugin : IBridgePlugin {
         sendSuccessCallback(callback, null, "已断开连接")
     }
 
-    /**
-     * 发送数据
-     */
+
     private fun sendBleData(params: String, callback: IBridgeCallback?) {
         try {
-            val json = JSONObject(params)
-            val deviceId = json.optString("deviceId", "")
-            val serviceId = json.optString("serviceId", "")
-            val characteristicId = json.optString("characteristicId", "")
-            val valueStr = json.optString("value", "")
-            val valueType = json.optString("valueType", "UTF8").uppercase(Locale.getDefault())
-            if (deviceId.isEmpty() || serviceId.isEmpty() || characteristicId.isEmpty()) {
+            val parsedData = try {
+                BleDataParser.parseData(params)
+            } catch (e: IllegalArgumentException) {
                 sendFailCallback(
                     callback,
                     QXBleErrorCode.UNKNOWN_ERROR,
-                    "deviceId/serviceId/characteristicId不能为空"
+                    e.message ?: "参数解析失败"
                 )
                 return
             }
-            val targetDevice = ble?.connectedDevices?.find { it.bleAddress == deviceId } ?: run {
-                sendFailCallback(callback, QXBleErrorCode.DEVICE_NOT_FOUND, "设备未连接")
+
+            val targetDevice = ble?.connectedDevices?.find { it.bleAddress == parsedData.deviceId } ?: run {
+                sendFailCallback(callback, QXBleErrorCode.NO_CONNECTION, "当前连接已断开")
                 return
             }
-            // 根据valueType解析数据
-            val data: ByteArray = when (valueType) {
-                "BASE64" -> {
-                    try {
-                        Base64.decode(valueStr, Base64.DEFAULT)
-                    } catch (e: IllegalArgumentException) {
-                        sendFailCallback(
-                            callback,
-                            QXBleErrorCode.WRITE_NOT_SUPPORTED,
-                            "Base64解码失败：${e.message}"
-                        )
-                        return
-                    }
-                }
-                "HEX", "16进制" -> {
-                    // 清理HEX字符串
-                    val cleanedHex = valueStr.replace(" ", "").uppercase(Locale.getDefault())
-                    if (cleanedHex.length % 2 != 0) {
-                        sendFailCallback(
-                            callback,
-                            QXBleErrorCode.WRITE_NOT_SUPPORTED,
-                            "HEX字符串长度必须是偶数"
-                        )
-                        return
-                    }
-                    try {
-                        ByteArray(cleanedHex.length / 2).apply {
-                            for (i in indices) {
-                                val startIndex = i * 2
-                                val hexByte = cleanedHex.substring(startIndex, startIndex + 2)
-                                this[i] = hexByte.toInt(16).toByte()
-                            }
-                        }
-                    } catch (e: NumberFormatException) {
-                        sendFailCallback(
-                            callback,
-                            QXBleErrorCode.WRITE_NOT_SUPPORTED,
-                            "HEX格式错误：${e.message}"
-                        )
-                        return
-                    }
-                }
-                "UTF8", "TEXT" -> {
-                    valueStr.toByteArray(Charsets.UTF_8)
-                }
-                else -> {
-                    // 未知类型，默认按UTF8处理
-                    Log.w(NAME, "未知的valueType：$valueType，默认按UTF8解析")
-                    valueStr.toByteArray(Charsets.UTF_8)
-                }
-            }
-            if (data.isEmpty()) {
-                sendFailCallback(
-                    callback,
-                    QXBleErrorCode.WRITE_NOT_SUPPORTED,
-                    "数据解析失败：value=$valueStr，type=$valueType"
-                )
-                return
-            }
-            Log.w(NAME, "开始写入")
-            Log.w(NAME, "写入---serviceId-------$serviceId")
-            Log.w(NAME, "写入---characteristicId-------$characteristicId")
+
+            Log.w(NAME, """
+                开始写入蓝牙数据：
+                - serviceId: ${parsedData.serviceId}
+                - characteristicId: ${parsedData.characteristicId}
+                - 数据长度: ${parsedData.data.size}字节
+                - 数据: ${ByteUtils.bytes2HexStr(parsedData.data)}
+            """.trimIndent())
+
             ble?.writeByUuid(
                 targetDevice,
-                data,
-                UUID.fromString(serviceId),
-                UUID.fromString(characteristicId),
+                parsedData.data,
+                UUID.fromString(parsedData.serviceId),
+                UUID.fromString(parsedData.characteristicId),
                 object : BleWriteCallback<BleDevice>() {
+
                     override fun onWriteSuccess(device: BleDevice, characteristic: BluetoothGattCharacteristic) {
-                        sendBleEvent(
-                            null,
-                            QXBLEventType.ON_BLE_WRITE_CHARACTERISTIC_VALUE_RESULT,
-                            JSONObject().apply {
-                                put("deviceId", device.bleAddress)
-                                put("serviceId", serviceId)
-                                put("characteristicId", characteristic.uuid.toString())
-                                put("success", true)
-                            }
-                        )
                         Log.w(NAME, "写入成功")
-                        sendSuccessCallback(callback, null, "数据发送成功")
+                        sendSuccessCallback(
+                            callback,
+                            JSONObject().apply {
+                                put("characteristicId", characteristic.uuid.toString())
+                                put("value", characteristic.value?.let {
+                                    ByteUtils.bytes2HexStr(characteristic.value)
+                                } ?: "")
+                            },
+                            "写入特征值成功"
+                        )
                     }
+
                     override fun onWriteFailed(device: BleDevice, failedCode: Int) {
-                        Log.w(NAME, "写入失败-------$failedCode")
+                        super.onWriteFailed(device, failedCode)
+                        Log.w(NAME, "写入失败，错误码：$failedCode")
                         sendFailCallback(
                             callback,
-                            QXBleErrorCode.WRITE_NOT_SUPPORTED,
-                            "数据发送失败: $failedCode"
+                            QXBleErrorCode.SYSTEM_ERROR,
+                            "数据发送失败: 错误码=$failedCode"
                         )
                     }
                 }
             )
         } catch (e: Exception) {
+            val errorMsg = "蓝牙数据发送异常：${e.message ?: "未知错误"}"
+            Log.e(NAME, errorMsg, e)
             sendFailCallback(
                 callback,
                 QXBleErrorCode.UNKNOWN_ERROR,
-                "写入数据异常：${e.message}"
+                errorMsg
             )
-            e.printStackTrace()
         }
     }
-
-
-
-
 
     private fun notifyBLECharacteristicValueChange(params: String, callback: IBridgeCallback?, webView: IBridgeWebView?) {
         try {
@@ -677,157 +938,86 @@ class QXBlePlugin : IBridgePlugin {
             val serviceUUID = jsonParams.getString("serviceId")
             val characteristicUUID = jsonParams.getString("characteristicId")
             val enable = jsonParams.getBoolean("enable")
-            
+            val gattEnable = jsonParams.optBoolean("gatt", true)
+
             // 验证设备连接状态
             val device = ble?.connectedDevices?.find { it.bleAddress == deviceMac } ?: run {
                 sendFailCallback(callback, QXBleErrorCode.DEVICE_NOT_FOUND, "设备未连接")
                 return
             }
-            
-            // 启用或关闭通知
-            enableCharacteristicNotification(deviceMac, serviceUUID, characteristicUUID, enable, callback)
-            
-            // 注册通知回调监听
+
+            // 启用或关闭 GATT 层通知（失败仅打印日志，不阻断后续流程）
+            if (gattEnable) {
+                runCatching {
+                    val bleClass = Ble::class.java
+                    val bleRequestImplField = bleClass.getDeclaredField("bleRequestImpl").apply { isAccessible = true }
+                    val bleRequestImpl = bleRequestImplField.get(ble) as? BleRequestImpl<*>
+                        ?: error("反射获取BleRequestImpl失败")
+
+                    val gatt = bleRequestImpl.getBluetoothGatt(deviceMac)
+                        ?: error("Gatt实例为空")
+
+                    val service = gatt.getService(UUID.fromString(serviceUUID))
+                        ?: error("未找到服务: $serviceUUID")
+
+                    val characteristic = service.getCharacteristic(UUID.fromString(characteristicUUID))
+                        ?: error("未找到特征: $characteristicUUID")
+
+                    val activity = currentActivity?.get()
+                        ?: error("当前Activity为空")
+
+                    if (ActivityCompat.checkSelfPermission(activity, Manifest.permission.BLUETOOTH_CONNECT) != PackageManager.PERMISSION_GRANTED) {
+                        error("缺少BLUETOOTH_CONNECT权限")
+                    }
+
+                    if (!gatt.setCharacteristicNotification(characteristic, enable)) {
+                        error("启用本地通知失败")
+                    }
+
+                    val descriptor = characteristic.getDescriptor(UUID.fromString("00002902-0000-1000-8000-00805f9b34fb"))
+                        ?: error("未找到CC'D描述符")
+
+                    val value = when {
+                        !enable -> BluetoothGattDescriptor.DISABLE_NOTIFICATION_VALUE
+                        (characteristic.properties and BluetoothGattCharacteristic.PROPERTY_NOTIFY) != 0 ->
+                            BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE
+                        (characteristic.properties and BluetoothGattCharacteristic.PROPERTY_INDICATE) != 0 ->
+                            BluetoothGattDescriptor.ENABLE_INDICATION_VALUE
+                        else -> error("特征不支持通知或指示")
+                    }
+                    descriptor.value = value
+                    if (gatt.writeDescriptor(descriptor)) {
+                        sendSuccessCallback(callback, JSONObject().apply {
+                            put("deviceId", deviceMac)
+                            put("serviceId", serviceUUID)
+                            put("characteristicId", characteristicUUID)
+                            put("enabled", enable)
+                        }, "CC'D描述符写入请求已发送")
+                        Log.d(NAME, "CC'D描述符写入请求已发送: enable=$enable")
+                    } else {
+                        sendFailCallback(callback, QXBleErrorCode.SYSTEM_ERROR, "CC'D描述符写入失败")
+                        error("CC'D描述符写入失败")
+                    }
+                }.onFailure { e ->
+                    Log.w(NAME, "gattEnable 处理失败（将继续注册通知回调）: ${e.message}")
+                    sendFailCallback(callback, QXBleErrorCode.SYSTEM_ERROR, "CC'D描述符写入失败")
+                }
+            }
+            // 注册通知回调监听（无论 gattEnable 是否成功均执行）
             ble?.enableNotifyByUuid(device, enable, UUID.fromString(serviceUUID), UUID.fromString(characteristicUUID), bleNotifyCallback(webView))
-            
-        } catch (e: Exception) {
-            sendFailCallback(callback, QXBleErrorCode.UNKNOWN_ERROR, "解析参数/调用方法异常：${e.message ?: "未知错误"}")
-            e.printStackTrace()
-        }
-    }
-
-    /**
-     * 启用或关闭特征通知/指示
-     * @param deviceMac 设备MAC地址
-     * @param serviceUUID 服务UUID
-     * @param characteristicUUID 特征UUID
-     * @param enable true=启用，false=关闭
-     * @param callback 回调
-     */
-    private fun enableCharacteristicNotification(
-        deviceMac: String,
-        serviceUUID: String,
-        characteristicUUID: String,
-        enable: Boolean,
-        callback: IBridgeCallback?
-    ) {
-        try {
-            // 获取 Gatt 实例
-            val gatt = getBluetoothGatt(deviceMac) ?: run {
-                sendFailCallback(callback, QXBleErrorCode.PERIPHERAL_NIL, "Gatt实例为空")
-                return
-            }
-            
-            // 查找服务
-            val service = gatt.getService(UUID.fromString(serviceUUID)) ?: run {
-                sendFailCallback(callback, QXBleErrorCode.NO_SERVICE, "未找到服务: $serviceUUID")
-                return
-            }
-            
-            // 查找特征
-            val characteristic = service.getCharacteristic(UUID.fromString(characteristicUUID)) ?: run {
-                sendFailCallback(callback, QXBleErrorCode.NO_CHARACTERISTIC, "未找到特征: $characteristicUUID")
-                return
-            }
-            
-            // 检查权限
-            val activity = currentActivity?.get() ?: run {
-                sendFailCallback(callback, QXBleErrorCode.PERIPHERAL_NIL, "当前Activity为空")
-                return
-            }
-            
-            if (ActivityCompat.checkSelfPermission(activity, Manifest.permission.BLUETOOTH_CONNECT) != PackageManager.PERMISSION_GRANTED) {
-                sendFailCallback(callback, QXBleErrorCode.PERMISSION_DENIED, "缺少BLUETOOTH_CONNECT权限")
-                return
-            }
-            
-            // 启用本地通知
-            val success = gatt.setCharacteristicNotification(characteristic, enable)
-            if (!success) {
-                sendFailCallback(callback, QXBleErrorCode.PROPERTY_NOT_SUPPORT, "启用本地通知失败")
-                return
-            }
-            
-            // 写入 CC'D 描述符
-            writeCCCDDescriptor(gatt, characteristic, enable, deviceMac, serviceUUID, characteristicUUID, callback)
-            
-        } catch (e: Exception) {
-            sendFailCallback(callback, QXBleErrorCode.UNKNOWN_ERROR, "启用通知异常：${e.message}")
-            e.printStackTrace()
-        }
-    }
-
-    /**
-     * 写入 CC'D (Client Characteristic Configuration Descriptor) 描述符
-     * @param gatt BluetoothGatt实例
-     * @param characteristic 特征对象
-     * @param enable true=启用，false=关闭
-     * @param deviceMac 设备MAC地址
-     * @param serviceUUID 服务UUID
-     * @param characteristicUUID 特征UUID
-     * @param callback 回调
-     */
-    private fun writeCCCDDescriptor(
-        gatt: BluetoothGatt,
-        characteristic: BluetoothGattCharacteristic,
-        enable: Boolean,
-        deviceMac: String,
-        serviceUUID: String,
-        characteristicUUID: String,
-        callback: IBridgeCallback?
-    ) {
-        // CC'D 标准 UUID
-        val ccdUUID = UUID.fromString("00002902-0000-1000-8000-00805f9b34fb")
-        
-        val descriptor = characteristic.getDescriptor(ccdUUID) ?: run {
-            sendFailCallback(callback, QXBleErrorCode.NO_CHARACTERISTIC, "未找到CC'D描述符")
-            return
-        }
-        
-        // 根据特征属性选择启用通知或指示
-        val value = if (enable) {
-            when {
-                (characteristic.properties and BluetoothGattCharacteristic.PROPERTY_NOTIFY) != 0 -> {
-                    Log.d(NAME, "使用 NOTIFY 模式")
-                    BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE
-                }
-                (characteristic.properties and BluetoothGattCharacteristic.PROPERTY_INDICATE) != 0 -> {
-                    Log.d(NAME, "使用 INDICATE 模式")
-                    BluetoothGattDescriptor.ENABLE_INDICATION_VALUE
-                }
-                else -> {
-                    sendFailCallback(callback, QXBleErrorCode.PROPERTY_NOT_SUPPORT, "特征不支持通知或指示")
-                    return
-                }
-            }
-        } else {
-            BluetoothGattDescriptor.DISABLE_NOTIFICATION_VALUE
-        }
-        
-        // 设置描述符值
-        descriptor.value = value
-        
-        // 写入描述符
-        val activity = currentActivity?.get()
-        if (activity != null && ActivityCompat.checkSelfPermission(activity, Manifest.permission.BLUETOOTH_CONNECT) != PackageManager.PERMISSION_GRANTED) {
-            sendFailCallback(callback, QXBleErrorCode.PERMISSION_DENIED, "缺少BLUETOOTH_CONNECT权限")
-            return
-        }
-        
-        val writeSuccess = gatt.writeDescriptor(descriptor)
-        
-        if (writeSuccess) {
-            Log.d(NAME, "CC'D描述符写入请求已发送: enable=$enable, value=${value.contentToString()}")
             sendSuccessCallback(callback, JSONObject().apply {
                 put("deviceId", deviceMac)
                 put("serviceId", serviceUUID)
                 put("characteristicId", characteristicUUID)
                 put("enabled", enable)
             }, if (enable) "通知已启用" else "通知已关闭")
-        } else {
-            sendFailCallback(callback, QXBleErrorCode.SYSTEM_ERROR, "CC'D描述符写入失败")
+
+        } catch (e: Exception) {
+            sendFailCallback(callback, QXBleErrorCode.UNKNOWN_ERROR, "解析参数/调用方法异常：${e.message ?: "未知错误"}")
+            e.printStackTrace()
         }
     }
+
 
     /**
      * 通过反射获取 BluetoothGatt 实例
@@ -847,36 +1037,37 @@ class QXBlePlugin : IBridgePlugin {
         }
     }
 
-
     private fun bleNotifyCallback(webView: IBridgeWebView?): BleNotifyCallback<BleDevice> {
         return object : BleNotifyCallback<BleDevice>(){
             override fun onChanged(device: BleDevice?, characteristic: BluetoothGattCharacteristic?) {
-                Log.w(NAME, "notify-onChanged")
-                Log.w(NAME, ByteUtils.toHexString(characteristic?.value))
+                Log.w(NAME, "notify-onChanged-${ByteUtils.bytes2HexStr(characteristic?.value)}")
                 sendBleEvent(
                     webView,
                     QXBLEventType.ON_BLE_CHARACTERISTIC_VALUE_CHANGE,
                     JSONObject().apply {
                         put("deviceId", device?.bleAddress)
-                        put("value", ByteUtils.toHexString(characteristic?.value))
+                        put("value", ByteUtils.bytes2HexStr(characteristic?.value))
                         put("characteristicId", characteristic?.uuid.toString())
                     }
                 )
             }
 
             override fun onNotifyCanceled(device: BleDevice?) {
-                super.onNotifyCanceled(device)
                 Log.w(NAME, "notify-onNotifyCanceled")
+                super.onNotifyCanceled(device)
+
             }
 
             override fun onNotifyFailed(device: BleDevice?, failedCode: Int) {
-                super.onNotifyFailed(device, failedCode)
                 Log.w(NAME, "notify-onNotifyFailed $failedCode")
+                super.onNotifyFailed(device, failedCode)
+
             }
 
             override fun onNotifySuccess(device: BleDevice?) {
-                super.onNotifySuccess(device)
                 Log.w(NAME, "notify-onNotifySuccess")
+                super.onNotifySuccess(device)
+
             }
         }
     }
@@ -890,6 +1081,8 @@ class QXBlePlugin : IBridgePlugin {
             }
             // 清空扫描到的设备列表
             scannedDevices.clear()
+            scannedDevicesInfo.clear()
+            systemKnownDevicesInfo.clear()
             // 释放蓝牙资源
             ble?.released()
             // ble = null
@@ -899,7 +1092,7 @@ class QXBlePlugin : IBridgePlugin {
                 "蓝牙适配器已关闭"
             )
             Log.d(NAME, "蓝牙适配器已关闭，所有连接已断开，资源已释放")
-            
+
         } catch (e: Exception) {
             sendFailCallback(
                 callback,
@@ -925,13 +1118,18 @@ class QXBlePlugin : IBridgePlugin {
             // 检查蓝牙权限
             val hasPermissions = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
                 ContextCompat.checkSelfPermission(activity, Manifest.permission.BLUETOOTH_SCAN) == PackageManager.PERMISSION_GRANTED &&
-                ContextCompat.checkSelfPermission(activity, Manifest.permission.BLUETOOTH_CONNECT) == PackageManager.PERMISSION_GRANTED
+                        ContextCompat.checkSelfPermission(activity, Manifest.permission.BLUETOOTH_CONNECT) == PackageManager.PERMISSION_GRANTED
             } else {
                 ContextCompat.checkSelfPermission(activity, Manifest.permission.BLUETOOTH) == PackageManager.PERMISSION_GRANTED &&
-                ContextCompat.checkSelfPermission(activity, Manifest.permission.BLUETOOTH_ADMIN) == PackageManager.PERMISSION_GRANTED
+                        ContextCompat.checkSelfPermission(activity, Manifest.permission.BLUETOOTH_ADMIN) == PackageManager.PERMISSION_GRANTED
             }
             if (!hasPermissions) {
-                sendFailCallback(callback, QXBleErrorCode.SYSTEM_ERROR, "蓝牙权限未授权")
+                sendBluetoothPermissionDenied(
+                    callback,
+                    "蓝牙权限未授权，请先授权",
+                    getBlePermissions().toList(),
+                    isNotDetermined = true
+                )
                 return
             }
             // 获取蓝牙状态
@@ -984,40 +1182,52 @@ class QXBlePlugin : IBridgePlugin {
                 sendFailCallback(callback, QXBleErrorCode.NOT_INIT, "未初始化蓝牙适配器")
                 return
             }
+            systemKnownDevicesInfo.clear()
+            ble?.let { includeSystemKnownDevices(it, null) }
             val devicesArray = JSONArray()
+            val emittedDeviceIds = mutableSetOf<String>()
             // 添加已扫描到的设备
             scannedDevicesInfo.forEach { deviceInfo ->
                 val device = deviceInfo.device
+                val systemKnownDevice = systemKnownDevicesInfo.firstOrNull { it.deviceId == device.bleAddress }
                 val deviceJson = JSONObject().apply {
                     put("name", device.bleName ?: "")
-                    put("deviceId", device.bleAddress)
                     put("RSSI", deviceInfo.rssi)
-                    put("rssi", deviceInfo.rssi)
-                    put("advertisData", deviceInfo.scanRecord?.let { 
-                        android.util.Base64.encodeToString(it, android.util.Base64.NO_WRAP) 
-                    } ?: "")
-                    put("advertisServiceUUIDs", JSONArray()) // 需要解析 scanRecord 获取
-                    put("localName", device.bleName ?: "")
-                    put("serviceData", JSONObject()) // 需要解析 scanRecord 获取
+                    put("deviceId", device.bleAddress)
+                    put("isSystemConnected", systemKnownDevice?.isSystemConnected == true)
+                    put("isBonded", systemKnownDevice?.isBonded == true)
                 }
                 devicesArray.put(deviceJson)
+                emittedDeviceIds.add(device.bleAddress)
             }
-            
-            // 添加已连接的设备
-            ble?.connectedDevices?.forEach { connectedDevice ->
-                val isAlreadyInList = scannedDevicesInfo.any { it.device.bleAddress == connectedDevice.bleAddress }
-                if (!isAlreadyInList) {
+
+            systemKnownDevicesInfo.forEach { deviceInfo ->
+                if (!emittedDeviceIds.contains(deviceInfo.deviceId) && deviceInfo.isSystemConnected) {
                     val deviceJson = JSONObject().apply {
-                        put("name", connectedDevice.bleName ?: "")
-                        put("deviceId", connectedDevice.bleAddress)
-                        put("RSSI", 0) // 已连接设备没有实时 RSSI
-                        put("rssi", 0)
-                        put("advertisData", "")
-                        put("advertisServiceUUIDs", JSONArray())
-                        put("localName", connectedDevice.bleName ?: "")
-                        put("serviceData", JSONObject())
+                        put("name", deviceInfo.name)
+                        put("RSSI", deviceInfo.rssi)
+                        put("deviceId", deviceInfo.deviceId)
+                        put("isSystemConnected", deviceInfo.isSystemConnected)
+                        put("isBonded", deviceInfo.isBonded)
                     }
                     devicesArray.put(deviceJson)
+                    emittedDeviceIds.add(deviceInfo.deviceId)
+                }
+            }
+
+            // 添加已连接的设备
+            ble?.connectedDevices?.forEach { connectedDevice ->
+                if (!emittedDeviceIds.contains(connectedDevice.bleAddress)) {
+                    val systemKnownDevice = systemKnownDevicesInfo.firstOrNull { it.deviceId == connectedDevice.bleAddress }
+                    val deviceJson = JSONObject().apply {
+                        put("name", connectedDevice.bleName ?: "")
+                        put("RSSI", 0) // 已连接设备没有实时 RSSI
+                        put("deviceId", connectedDevice.bleAddress)
+                        put("isSystemConnected", systemKnownDevice?.isSystemConnected == true)
+                        put("isBonded", systemKnownDevice?.isBonded == true)
+                    }
+                    devicesArray.put(deviceJson)
+                    emittedDeviceIds.add(connectedDevice.bleAddress)
                 }
             }
 
@@ -1030,6 +1240,79 @@ class QXBlePlugin : IBridgePlugin {
             sendFailCallback(callback, QXBleErrorCode.SYSTEM_ERROR, "获取已发现设备失败：${e.message}")
             Log.e(NAME, "获取蓝牙设备异常", e)
         }
+    }
+
+    private fun checkBluetoothPermission(callback: IBridgeCallback?) {
+        val activity = currentActivity?.get() ?: run {
+            sendFailCallback(callback, QXBleErrorCode.PERIPHERAL_NIL, "当前Activity为空")
+            return
+        }
+
+        val bluetoothAdapter = BluetoothAdapter.getDefaultAdapter()
+        val requiredPermissions = getBlePermissions()
+        val grantedPermissions = requiredPermissions.filter {
+            ContextCompat.checkSelfPermission(activity, it) == PackageManager.PERMISSION_GRANTED
+        }
+        val deniedPermissions = requiredPermissions.filterNot(grantedPermissions::contains)
+        val hasPermissions = deniedPermissions.isEmpty()
+        val hasRequestedBefore = hasRequestedBlePermissions(activity)
+
+        val authorization = when {
+            hasPermissions -> 1
+            hasRequestedBefore -> 2
+            else -> 0
+        }
+        val authorizationDesc = when (authorization) {
+            1 -> "authorized"
+            2 -> "denied"
+            else -> "notDetermined"
+        }
+
+        val permissionData = JSONObject().apply {
+            put("authorization", authorization)
+            put("authorizationDesc", authorizationDesc)
+            put("isAuthorized", hasPermissions)
+            put("isDenied", !hasPermissions && hasRequestedBefore)
+            put("isNotDetermined", !hasPermissions && !hasRequestedBefore)
+            put("isSupported", bluetoothAdapter != null)
+            put("grantedPermissions", JSONArray(grantedPermissions))
+            put("deniedPermissions", JSONArray(deniedPermissions))
+        }
+
+        sendSuccessCallback(callback, permissionData, "权限检查完成")
+    }
+
+    private fun sendBluetoothPermissionDenied(
+        callback: IBridgeCallback?,
+        message: String,
+        deniedPermissions: List<String> = emptyList(),
+        isNotDetermined: Boolean = false
+    ) {
+        callback?.onError(
+            QXBridgeError.noPermission(
+                message,
+                mapOf(
+                    "deniedPermissions" to deniedPermissions,
+                    "isAuthorized" to false,
+                    "isDenied" to !isNotDetermined,
+                    "isNotDetermined" to isNotDetermined
+                )
+            )
+        )
+    }
+
+    private fun requestBluetoothPermission(callback: IBridgeCallback?) {
+        val activity = currentActivity?.get() ?: run {
+            sendFailCallback(callback, QXBleErrorCode.PERIPHERAL_NIL, "当前Activity为空")
+            return
+        }
+
+        if (checkBlePermissions(activity)) {
+            sendSuccessCallback(callback, null, "蓝牙权限已授权")
+            return
+        }
+
+        requestBlePermissions(activity, callback, initAfterGranted = false)
     }
 
     fun getBlePermissions(): Array<String> {
@@ -1052,7 +1335,23 @@ class QXBlePlugin : IBridgePlugin {
         }
     }
 
-    private fun requestBlePermissions(activity: Activity, callback: IBridgeCallback?) {
+    private fun hasRequestedBlePermissions(activity: Activity): Boolean {
+        return activity.getSharedPreferences(BLE_PERMISSION_PREFS, Activity.MODE_PRIVATE)
+            .getBoolean(KEY_BLE_PERMISSION_REQUESTED, false)
+    }
+
+    private fun markBlePermissionsRequested(activity: Activity) {
+        activity.getSharedPreferences(BLE_PERMISSION_PREFS, Activity.MODE_PRIVATE)
+            .edit(commit = false) {
+                putBoolean(KEY_BLE_PERMISSION_REQUESTED, true)
+            }
+    }
+
+    private fun requestBlePermissions(
+        activity: Activity,
+        callback: IBridgeCallback?,
+        initAfterGranted: Boolean = true
+    ) {
         ClosureRegistry.register("onRequestPermissionsResult", object : IBridgeCallback {
             override fun onSuccess(result: Any?) {
                 try {
@@ -1070,9 +1369,13 @@ class QXBlePlugin : IBridgePlugin {
                     }
                     if (deniedPermissions.isNotEmpty()) {
                         Toast.makeText(activity, "蓝牙权限被拒绝", Toast.LENGTH_SHORT).show()
-                        sendFailCallback(callback, QXBleErrorCode.PERMISSION_DENIED, "蓝牙权限被拒绝")
+                        sendBluetoothPermissionDenied(callback, "蓝牙权限被拒绝", deniedPermissions)
                     } else {
-                        initBle(callback)
+                        if (initAfterGranted) {
+                            initBle(callback)
+                        } else {
+                            sendSuccessCallback(callback, null, "蓝牙权限已授权")
+                        }
                     }
                 } catch (e: Exception) {
                     sendFailCallback(callback, QXBleErrorCode.UNKNOWN_ERROR, "权限回调解析失败: ${e.message}")
@@ -1084,6 +1387,7 @@ class QXBlePlugin : IBridgePlugin {
         })
 
         val permissions = getBlePermissions()
+        markBlePermissionsRequested(activity)
         ActivityCompat.requestPermissions(activity, permissions, REQUEST_CODE_BLE_PERMISSIONS)
     }
 
@@ -1151,14 +1455,12 @@ class QXBlePlugin : IBridgePlugin {
             val serviceId = service.uuid.toString()
             service.characteristics.forEach characteristicLoop@ { characteristic ->
                 try {
-                    val properties = formatCharacteristicProperties(characteristic.properties)
+                    val properties = QXBleUtils.formatCharacteristicProperties(characteristic.properties)
                     val charJson = JSONObject().apply {
                         put("serviceId", serviceId)
                         put("characteristicId", characteristic.uuid.toString())
                         put("properties", properties)
-                        put("value", characteristic.value?.let {
-                            Base64.encodeToString(it, Base64.NO_WRAP)
-                        } ?: "")
+                        put("isNotifying", false) // Android需要单独跟踪通知状态
                     }
                     characteristicsArray.put(charJson)
                 } catch (e: Exception) {
@@ -1170,19 +1472,45 @@ class QXBlePlugin : IBridgePlugin {
         return characteristicsArray
     }
 
-    private fun formatCharacteristicProperties(properties: Int): JSONArray {
-        val props = mutableListOf<String>()
-        if (properties <= 0) return JSONArray(props)
-        if ((properties and BluetoothGattCharacteristic.PROPERTY_READ) != 0) props.add("read")
-        if ((properties and BluetoothGattCharacteristic.PROPERTY_WRITE) != 0) props.add("write")
-        if ((properties and BluetoothGattCharacteristic.PROPERTY_WRITE_NO_RESPONSE) != 0) props.add("writeWithoutResponse")
-        if ((properties and BluetoothGattCharacteristic.PROPERTY_NOTIFY) != 0) props.add("notify")
-        if ((properties and BluetoothGattCharacteristic.PROPERTY_INDICATE) != 0) props.add("indicate")
-        return JSONArray(props)
+    /**
+     * 请求更大的MTU
+     * @param deviceId 设备MAC地址
+     * @param requestedMtu 请求的MTU大小
+     * @param callback 回调
+     */
+    private fun requestMtu(deviceId: String, requestedMtu: Int = 255, callback: IBridgeCallback?) {
+        try {
+            ble?.setMTU(deviceId, requestedMtu, object : cn.com.heaton.blelibrary.ble.callback.BleMtuCallback<BleDevice>() {
+                override fun onMtuChanged(device: BleDevice?, mtu: Int, status: Int) {
+                    if (status == 0) { // GATT_SUCCESS
+                        Log.d(NAME, "MTU协商成功: $mtu")
+                        sendSuccessCallback(
+                            callback,
+                            JSONObject().apply {
+                                put("deviceId", deviceId)
+                                put("requestedMtu", requestedMtu)
+                                put("actualMtu", mtu)
+                            },
+                            "MTU协商成功，实际大小: ${mtu}字节"
+                        )
+                    } else {
+                        Log.e(NAME, "MTU协商失败，状态码: $status")
+                        sendFailCallback(callback, QXBleErrorCode.SYSTEM_ERROR, "MTU协商失败，状态码: $status")
+                    }
+                }
+            })
+
+            Log.d(NAME, "MTU请求已发送，请求大小: $requestedMtu")
+        } catch (e: Exception) {
+            sendFailCallback(callback, QXBleErrorCode.UNKNOWN_ERROR, "MTU请求异常: ${e.message}")
+            Log.e(NAME, "MTU请求异常", e)
+        }
     }
 
     fun onDestroy() {
         scannedDevices.clear()
+        scannedDevicesInfo.clear()
+        systemKnownDevicesInfo.clear()
         currentActivity?.clear()
     }
 }

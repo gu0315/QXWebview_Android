@@ -2,9 +2,12 @@ package com.jd.hybrid
 
 import android.annotation.SuppressLint
 import android.app.AlertDialog
+import android.graphics.Bitmap
 import android.graphics.Color
 import android.os.Build
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.util.Log
 import android.view.Gravity
 import android.view.View
@@ -13,8 +16,10 @@ import android.webkit.JsPromptResult
 import android.webkit.JsResult
 import android.webkit.WebChromeClient
 import android.webkit.WebView
+import android.webkit.WebViewClient
 import android.widget.EditText
 import android.widget.FrameLayout
+import android.widget.ProgressBar
 import android.widget.RelativeLayout
 import android.widget.TextView
 import androidx.activity.OnBackPressedCallback
@@ -22,17 +27,59 @@ import androidx.appcompat.app.AppCompatActivity
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import com.jd.plugins.ClosureRegistry
+import com.jd.plugins.PageResultCenter
 import com.jd.plugins.QXBridgePluginRegister
+import com.jd.plugins.QXHostBridgePlugin
+import com.jd.plugins.QXLifecyclePlugin
 import org.json.JSONArray
 import org.json.JSONObject
 
 
 open class QXWebViewActivity : AppCompatActivity() {
 
+    enum class NavigationBarStyle(
+        val rawValue: Int,
+        val jsValue: String,
+        val backgroundColor: Int,
+        val foregroundColor: Int,
+        val lightStatusBar: Boolean
+    ) {
+        DEFAULT(
+            rawValue = 0,
+            jsValue = "default",
+            backgroundColor = Color.WHITE,
+            foregroundColor = Color.BLACK,
+            lightStatusBar = true
+        ),
+        BLACK(
+            rawValue = 1,
+            jsValue = "black",
+            backgroundColor = Color.BLACK,
+            foregroundColor = Color.WHITE,
+            lightStatusBar = false
+        );
+
+        companion object {
+            fun fromRawValue(rawValue: Int): NavigationBarStyle? = when (rawValue) {
+                0 -> DEFAULT
+                1 -> BLACK
+                else -> null
+            }
+
+            fun fromJsValue(value: String): NavigationBarStyle? = when (value.trim().lowercase()) {
+                DEFAULT.jsValue, "light" -> DEFAULT
+                BLACK.jsValue, "dark" -> BLACK
+                else -> null
+            }
+        }
+    }
+
     companion object {
         private const val TAG = "QXWebViewActivity"
         private const val NAV_BAR_HEIGHT_DP = 48
         private const val STATUS_BAR_DEFAULT_DP = 24
+        private const val INITIAL_LOADING_TIMEOUT_MS = 10000L
+        private const val INITIAL_LOADING_PAGE_FINISH_FALLBACK_MS = 3000L
 
         const val EXTRA_URL = "extra_url"
         const val EXTRA_IMMERSIVE = "extra_immersive"
@@ -46,9 +93,17 @@ open class QXWebViewActivity : AppCompatActivity() {
     private lateinit var navBar: RelativeLayout
     private lateinit var titleView: TextView
     private lateinit var backBtn: TextView
+    private var initialLoadingView: View? = null
+    private val initialLoadingHandler = Handler(Looper.getMainLooper())
+    private val initialLoadingTimeoutRunnable = Runnable { hideInitialLoading() }
+    private val initialLoadingPageFinishRunnable = Runnable { hideInitialLoading() }
 
     private var isImmersive = false
     private var isNavBarVisible = false
+    private var navigationBarStyleOverride: NavigationBarStyle? = null
+
+    /** 本页注册的 Host 桥插件，销毁时从全局表移除，避免多页面 delegate 与泄漏问题 */
+    private var registeredHostBridgePlugin: QXHostBridgePlugin? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -58,9 +113,46 @@ open class QXWebViewActivity : AppCompatActivity() {
         setupBackPressedHandler()
         // 从 Intent 读取配置
         applyIntentConfig()
-        QXBridgePluginRegister.registerAllPlugins(webView)
+        registeredHostBridgePlugin = QXBridgePluginRegister.registerAllPlugins(webView)
+        QXLifecyclePlugin.dispatchPageLifecycle(webView, "pageLoad", "onCreate")
     }
 
+    override fun onStart() {
+        super.onStart()
+        QXLifecyclePlugin.dispatchPageLifecycle(webView, "pageWillShow", "onStart")
+    }
+
+    override fun onResume() {
+        super.onResume()
+        QXLifecyclePlugin.dispatchPageLifecycle(webView, "pageShow", "onResume")
+    }
+
+    override fun onPause() {
+        QXLifecyclePlugin.dispatchPageLifecycle(webView, "pageWillHide", "onPause")
+        super.onPause()
+    }
+
+    override fun onStop() {
+        QXLifecyclePlugin.dispatchPageLifecycle(webView, "pageHide", "onStop")
+        super.onStop()
+    }
+
+    override fun onDestroy() {
+        QXLifecyclePlugin.dispatchPageLifecycle(webView, "pageDestroy", "onDestroy")
+        // 取消兜底：本页是"打开并等回传"的子页，用户直接返回（未调 closeWithResult）
+        // 时回传 cancelled，避免打开方的 await 永久挂起。closeWithResult 已消费时此处为 no-op。
+        if (isFinishing) {
+            intent?.getStringExtra(PageResultCenter.EXTRA_PAGE_ID)?.let {
+                PageResultCenter.cancel(it)
+            }
+        }
+        QXBridgePluginRegister.unregisterHostBridgePlugin(registeredHostBridgePlugin)
+        registeredHostBridgePlugin = null
+        QXLifecyclePlugin.clear(webView)
+        initialLoadingHandler.removeCallbacks(initialLoadingTimeoutRunnable)
+        initialLoadingHandler.removeCallbacks(initialLoadingPageFinishRunnable)
+        super.onDestroy()
+    }
 
     private fun applyIntentConfig() {
         val immersiveMode = intent.getBooleanExtra(EXTRA_IMMERSIVE, true)
@@ -93,18 +185,39 @@ open class QXWebViewActivity : AppCompatActivity() {
         webView = createWebView()
         setupUA()
         setupWebChromeClient()
+        setupWebViewClient()
         root.addView(webView, FrameLayout.LayoutParams(
             FrameLayout.LayoutParams.MATCH_PARENT,
             FrameLayout.LayoutParams.MATCH_PARENT
         ))
+        initInitialLoadingView()
         initNavBar()
         updateLayout()
+        showInitialLoading()
     }
 
     /**
      * 创建 WebView
      */
     protected open fun createWebView(): JDWebView = JDWebView(this)
+
+    private fun setupWebViewClient() {
+        webView.webViewClient = object : WebViewClient() {
+            override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
+                super.onPageStarted(view, url, favicon)
+                showInitialLoading()
+            }
+
+            override fun onPageCommitVisible(view: WebView?, url: String?) {
+                super.onPageCommitVisible(view, url)
+            }
+
+            override fun onPageFinished(view: WebView?, url: String?) {
+                super.onPageFinished(view, url)
+                scheduleInitialLoadingPageFinishFallback()
+            }
+        }
+    }
 
     private fun setupWebChromeClient() {
         webView.webChromeClient = object : WebChromeClient() {
@@ -168,6 +281,71 @@ open class QXWebViewActivity : AppCompatActivity() {
 
     // endregion
 
+    private fun initInitialLoadingView() {
+        val loadingContainer = FrameLayout(this).apply {
+            setBackgroundColor(Color.WHITE)
+            isClickable = true
+            visibility = View.GONE
+        }
+        val content = RelativeLayout(this)
+        val progressBar = ProgressBar(this).apply {
+            id = View.generateViewId()
+            isIndeterminate = true
+        }
+        content.addView(progressBar, RelativeLayout.LayoutParams(dp2px(32f), dp2px(32f)).apply {
+            addRule(RelativeLayout.CENTER_HORIZONTAL)
+            addRule(RelativeLayout.CENTER_VERTICAL)
+        })
+        val textView = TextView(this).apply {
+            text = "加载中..."
+            textSize = 14f
+            setTextColor(Color.parseColor("#666666"))
+            gravity = Gravity.CENTER
+        }
+        content.addView(textView, RelativeLayout.LayoutParams(
+            RelativeLayout.LayoutParams.WRAP_CONTENT,
+            RelativeLayout.LayoutParams.WRAP_CONTENT
+        ).apply {
+            addRule(RelativeLayout.CENTER_HORIZONTAL)
+            addRule(RelativeLayout.BELOW, progressBar.id)
+            topMargin = dp2px(12f)
+        })
+        loadingContainer.addView(content, FrameLayout.LayoutParams(
+            FrameLayout.LayoutParams.MATCH_PARENT,
+            FrameLayout.LayoutParams.MATCH_PARENT
+        ))
+        root.addView(loadingContainer, FrameLayout.LayoutParams(
+            FrameLayout.LayoutParams.MATCH_PARENT,
+            FrameLayout.LayoutParams.MATCH_PARENT
+        ))
+        initialLoadingView = loadingContainer
+    }
+
+    fun showInitialLoading() {
+        initialLoadingHandler.removeCallbacks(initialLoadingTimeoutRunnable)
+        initialLoadingHandler.removeCallbacks(initialLoadingPageFinishRunnable)
+        initialLoadingView?.apply {
+            visibility = View.VISIBLE
+            bringToFront()
+        }
+        navBar.bringToFront()
+        initialLoadingHandler.postDelayed(initialLoadingTimeoutRunnable, INITIAL_LOADING_TIMEOUT_MS)
+    }
+
+    fun hideInitialLoading() {
+        initialLoadingHandler.removeCallbacks(initialLoadingTimeoutRunnable)
+        initialLoadingHandler.removeCallbacks(initialLoadingPageFinishRunnable)
+        initialLoadingView?.visibility = View.GONE
+    }
+
+    private fun scheduleInitialLoadingPageFinishFallback() {
+        initialLoadingHandler.removeCallbacks(initialLoadingPageFinishRunnable)
+        initialLoadingHandler.postDelayed(
+            initialLoadingPageFinishRunnable,
+            INITIAL_LOADING_PAGE_FINISH_FALLBACK_MS
+        )
+    }
+
 
     // region 导航栏
     private fun initNavBar() {
@@ -199,6 +377,7 @@ open class QXWebViewActivity : AppCompatActivity() {
             FrameLayout.LayoutParams.MATCH_PARENT,
             dp2px(NAV_BAR_HEIGHT_DP.toFloat())
         ))
+        applyNavigationBarStyle(resolveNavigationBarStyle())
     }
 
     private fun updateLayout() {
@@ -228,6 +407,12 @@ open class QXWebViewActivity : AppCompatActivity() {
         navBar.setBackgroundColor(color)
     }
 
+    fun setNavigationBarStyle(style: NavigationBarStyle) {
+        navigationBarStyleOverride = style
+        applyNavigationBarStyle(style)
+        applyStatusBarAppearance(style)
+    }
+
     // region 状态栏
 
     /**
@@ -238,22 +423,41 @@ open class QXWebViewActivity : AppCompatActivity() {
     protected fun setImmersiveStatusBar(enable: Boolean, lightStatusBar: Boolean) {
         isImmersive = enable
         WindowCompat.setDecorFitsSystemWindows(window, !enable)
+        val resolvedStyle = resolveNavigationBarStyle()
 
         if (enable) {
             window.statusBarColor = Color.TRANSPARENT
-            WindowInsetsControllerCompat(window, window.decorView).apply {
-                isAppearanceLightStatusBars = lightStatusBar
-            }
         } else {
-            window.statusBarColor = Color.WHITE
-            WindowInsetsControllerCompat(window, window.decorView).apply {
-                isAppearanceLightStatusBars = true
-            }
+            window.statusBarColor = resolvedStyle.backgroundColor
         }
+        applyStatusBarAppearance(resolvedStyle, fallbackLightStatusBar = lightStatusBar)
         updateLayout()
     }
 
     // region 工具方法
+    private fun resolveNavigationBarStyle(): NavigationBarStyle =
+        navigationBarStyleOverride ?: NavigationBarStyle.DEFAULT
+
+    private fun applyNavigationBarStyle(style: NavigationBarStyle) {
+        navBar.setBackgroundColor(style.backgroundColor)
+        titleView.setTextColor(style.foregroundColor)
+        backBtn.setTextColor(style.foregroundColor)
+    }
+
+    private fun applyStatusBarAppearance(
+        style: NavigationBarStyle,
+        fallbackLightStatusBar: Boolean = style.lightStatusBar
+    ) {
+        val lightStatusBar = if (navigationBarStyleOverride != null) {
+            style.lightStatusBar
+        } else {
+            fallbackLightStatusBar
+        }
+        WindowInsetsControllerCompat(window, window.decorView).apply {
+            isAppearanceLightStatusBars = lightStatusBar
+        }
+    }
+
     private fun setupUA() {
         webView.settings.userAgentString = buildString {
             append(webView.settings.userAgentString)

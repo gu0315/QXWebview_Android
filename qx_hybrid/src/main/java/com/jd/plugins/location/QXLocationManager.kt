@@ -3,15 +3,21 @@ package com.jd.plugins.location
 import android.Manifest
 import android.app.Activity
 import android.content.Context
+import android.content.Intent
 import android.content.SharedPreferences
 import android.content.pm.PackageManager
+import android.location.Address
+import android.location.Geocoder
 import android.location.Location
 import android.location.LocationListener
 import android.location.LocationManager
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
+import android.os.HandlerThread
 import android.os.Looper
+import android.provider.Settings
 import android.util.Log
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
@@ -20,6 +26,7 @@ import com.jd.jdbridge.base.IBridgeCallback
 import com.jd.plugins.utils.GCJ02Converter
 import org.json.JSONObject
 import java.lang.ref.WeakReference
+import java.util.Locale
 import java.util.concurrent.TimeUnit
 
 class QXLocationManager private constructor(context: Context) {
@@ -45,17 +52,27 @@ class QXLocationManager private constructor(context: Context) {
 
     private val mainHandler = Handler(Looper.getMainLooper())
     private val locationListeners = mutableListOf<LocationListener>()
+    private val workerThread: HandlerThread by lazy {
+        HandlerThread("QXLocationWorker").apply { start() }
+    }
+    private val workerHandler: Handler by lazy { Handler(workerThread.looper) }
+    private val geocoder: Geocoder? by lazy {
+        context?.let { Geocoder(it, Locale.CHINA) }
+    }
 
     private var locationCallback: IBridgeCallback? = null
-    private var permissionCallback: ((Boolean) -> Unit)? = null
 
     private var isCallbackInvoked = false
     private var bestLocation: Location? = null
+    private var hasFreshLocation = false
 
     private var timeoutRunnable: Runnable? = null
 
     private var targetAccuracy = LocationConstants.DEFAULT_ACCURACY
     private var timeout = LocationConstants.DEFAULT_TIMEOUT.toLong()
+
+    private var activityRef: WeakReference<Activity>? = null
+    private var currentParams: Map<String, Any>? = null
 
     private val sharedPrefs: SharedPreferences? by lazy {
         context?.getSharedPreferences("QXLocationPrefs", Context.MODE_PRIVATE)
@@ -70,13 +87,25 @@ class QXLocationManager private constructor(context: Context) {
     fun getLocation(activity: Activity, params: Map<String, Any>? = null) {
         clear()
 
+        activityRef = WeakReference(activity)
+        currentParams = params
+
+        // 每次请求都回到默认值，避免上一笔调用的严格参数串到下一笔请求。
+        targetAccuracy = LocationConstants.DEFAULT_ACCURACY
+        timeout = LocationConstants.DEFAULT_TIMEOUT.toLong()
+
         params?.let {
-            targetAccuracy = (it["accuracy"] as? Number)?.toInt() ?: targetAccuracy
-            timeout = (it["timeout"] as? Number)?.toLong() ?: timeout
+            targetAccuracy = maxOf(1, (it["accuracy"] as? Number)?.toInt() ?: targetAccuracy)
+            timeout = maxOf(1000L, (it["timeout"] as? Number)?.toLong() ?: timeout)
         }
 
         if (!hasLocationPermission()) {
-            requestPermission(activity)
+            // 已被永久拒绝时不再弹系统权限框，避免打扰用户，直接回落到失败回调。
+            if (isPermissionPermanentlyDenied(activity)) {
+                handlePermissionDenied()
+            } else {
+                requestPermission(activity)
+            }
             return
         }
 
@@ -91,7 +120,24 @@ class QXLocationManager private constructor(context: Context) {
         return fine || coarse
     }
 
+    /**
+     * 判断定位权限是否已被永久拒绝（用户勾选过"不再询问"或系统策略禁止）。
+     * 判定条件：曾经请求过一次，且当前 shouldShowRequestPermissionRationale 返回 false。
+     */
+    private fun isPermissionPermanentlyDenied(activity: Activity): Boolean {
+        val requestedOnce = sharedPrefs?.getBoolean(LocationConstants.KEY_PERMISSION_REQUESTED, false) ?: false
+        if (!requestedOnce) return false
+        val fineRationale = ActivityCompat.shouldShowRequestPermissionRationale(
+            activity, Manifest.permission.ACCESS_FINE_LOCATION
+        )
+        val coarseRationale = ActivityCompat.shouldShowRequestPermissionRationale(
+            activity, Manifest.permission.ACCESS_COARSE_LOCATION
+        )
+        return !fineRationale && !coarseRationale
+    }
+
     private fun requestPermission(activity: Activity) {
+        sharedPrefs?.edit()?.putBoolean(LocationConstants.KEY_PERMISSION_REQUESTED, true)?.apply()
         ActivityCompat.requestPermissions(
             activity,
             arrayOf(
@@ -106,7 +152,24 @@ class QXLocationManager private constructor(context: Context) {
         if (requestCode != LocationConstants.PERMISSION_REQUEST_CODE) return
         val granted = grantResults.any { it == PackageManager.PERMISSION_GRANTED }
         if (granted) startLocation()
-        else callbackError(LocationConstants.ERROR_PERMISSION_DENIED, LocationConstants.PERMISSION_DENIED_MSG)
+        else handlePermissionDenied()
+    }
+
+    /**
+     * 无权限一律回调一次失败结果，避免调用方悬挂。
+     * 参数里的 requestPermission 只控制是否顺便跳到系统设置页，与回调本身解耦。
+     */
+    private fun handlePermissionDenied() {
+        if (isCallbackInvoked) return
+        isCallbackInvoked = true
+        val result = buildEmptyResult(
+            locationType = "failure",
+            hasPermission = false,
+            isEnable = isLocationEnabled()
+        ).apply {
+            put("msg", LocationConstants.PERMISSION_DENIED_MSG)
+        }
+        callbackSuccess(result)
     }
 
     // ===================== 定位主流程 =====================
@@ -125,22 +188,27 @@ class QXLocationManager private constructor(context: Context) {
         startParallelRequest()
     }
 
-    /** 修复：历史坐标逻辑收紧，只返回高精度有效坐标，不优先返回 */
+    /**
+     * 预热 lastKnownLocation 作为候选点，加快超时兜底时的可用性；
+     * 但不直接回调，避免前端总是先收到 locationType=cache。
+     */
     private fun tryReturnLastKnown() {
         val gps = locationManager?.getLastKnownLocation(LocationManager.GPS_PROVIDER)
         val net = locationManager?.getLastKnownLocation(LocationManager.NETWORK_PROVIDER)
 
         val best = listOfNotNull(gps, net)
             .filter { isValidLocation(it) }
+            // 临时结果优先“先给坐标”，允许精度比正式门槛稍宽一些，最终结果仍由实时定位兜底。
             .filter {
-                // 优化1：过期时间从2分钟→30秒，精度从100米→50米，只取近期高精度坐标
-                System.currentTimeMillis() - it.time < TimeUnit.SECONDS.toMillis(30) &&
-                        it.accuracy <= 50
+                System.currentTimeMillis() - it.time < TimeUnit.SECONDS.toMillis(120) &&
+                        it.accuracy <= maxOf(targetAccuracy, 80)
             }
             .maxByOrNull { providerWeight(it) }
 
         best?.let {
-            processLocation(it, isTemp = true)
+            if (isBetterLocation(it, bestLocation)) {
+                bestLocation = it
+            }
         }
     }
 
@@ -156,13 +224,13 @@ class QXLocationManager private constructor(context: Context) {
             val listener = createListener()
             locationListeners.add(listener)
 
-            // 优化2：合理的定位回调参数，过滤无效频繁回调 + 子线程处理定位回调，不卡主线程
+            // minTime/minDistance 用来过滤高频无效回调；Looper 复用调用方线程。
             lm.requestLocationUpdates(
                 provider,
-                1000L,      // 最小更新间隔1秒
-                1f,         // 最小距离变化1米
+                500L,
+                0f,
                 listener,
-                Looper.myLooper() // 子线程Looper，避免主线程卡顿
+                Looper.myLooper()
             )
         }
     }
@@ -172,13 +240,13 @@ class QXLocationManager private constructor(context: Context) {
             override fun onLocationChanged(location: Location) {
                 if (!isValidLocation(location)) return
 
+                hasFreshLocation = true
                 if (isBetterLocation(location, bestLocation)) {
                     bestLocation = location
                 }
 
-                val isGps = location.provider == LocationManager.GPS_PROVIDER
-                // 满足精度要求，直接返回最优结果
-                if (isGps || location.accuracy <= targetAccuracy) {
+                // 统一按目标精度回调，避免 GPS 初始漂移点过早返回，导致 street 落到邻近道路。
+                if (location.accuracy <= targetAccuracy) {
                     processLocation(location)
                 }
             }
@@ -189,76 +257,188 @@ class QXLocationManager private constructor(context: Context) {
         }
     }
 
-    // ===================== 选点 & 坐标系修复【核心优化】 =====================
-    /** 修复3：重构最优坐标判断，GPS绝对优先，精度权重合理，彻底解决优先级错误 */
+    // ===================== 选点 & 坐标系 =====================
+    /**
+     * 最优坐标判定优先级：GPS > 网络；同源比精度；跨源允许 50m 以内的精度差；最后比时间。
+     */
     private fun isBetterLocation(newLoc: Location, oldLoc: Location?): Boolean {
         if (oldLoc == null) return true
 
-        // 规则1：GPS定位 永远优于 网络定位，无论精度如何
         val newIsGps = newLoc.provider == LocationManager.GPS_PROVIDER
         val oldIsGps = oldLoc.provider == LocationManager.GPS_PROVIDER
         if (newIsGps && !oldIsGps) return true
         if (!newIsGps && oldIsGps) return false
 
-        // 规则2：同定位源，精度更高的更优（数值越小精度越高）
         if (newLoc.provider == oldLoc.provider) {
             return newLoc.accuracy < oldLoc.accuracy
         }
 
-        // 规则3：精度差值超过50米，才认为精度差的坐标无效
         val accuracyDelta = newLoc.accuracy - oldLoc.accuracy
         if (accuracyDelta > 50) return false
 
-        // 规则4：同精度下，最新的坐标更优
         return newLoc.time > oldLoc.time
     }
 
+    /** lastKnownLocation 选点时的权重：GPS 绝对优先。 */
     private fun providerWeight(loc: Location): Int {
         return when (loc.provider) {
-            LocationManager.GPS_PROVIDER -> 10 // 修复4：提高GPS权重，绝对优先
+            LocationManager.GPS_PROVIDER -> 10
             LocationManager.NETWORK_PROVIDER -> 2
             else -> 1
         }
     }
 
-    /** 修复5：坐标系转换逻辑修正【最核心】+ 满足精度后立即停止定位 */
-    private fun processLocation(location: Location, isTemp: Boolean = false) {
-        if (isCallbackInvoked && !isTemp) return
+    /**
+     * 核心：组装与 iOS 对齐的结果 JSON。
+     * 坐标统一由 WGS84 转换为 GCJ02（解决国内 GPS 偏移）；
+     * 是否返回地址字段由前端参数决定：
+     * - 默认返回省/市/区；
+     * - 显式传 needAddress=true 时再补充 street / streetNum。
+     */
+    private fun processLocation(location: Location) {
+        if (isCallbackInvoked) return
 
-        // ✅ 核心修复：所有定位源统一转换为 GCJ02火星坐标系，解决GPS偏移问题
         val (lat, lng) = try {
             GCJ02Converter.wgs84ToGcj02(location.latitude, location.longitude)
         } catch (e: Exception) {
-            Pair(location.latitude, location.longitude)
+            GCJ02Converter.LatLng(location.latitude, location.longitude)
         }
+
+        val speed = if (location.hasSpeed()) location.speed.toDouble() else -1.0
+        val altitude = if (location.hasAltitude()) location.altitude else 0.0
 
         val result = JSONObject().apply {
             put("latitude", lat)
             put("longitude", lng)
-            put("accuracy", location.accuracy)
-            put("provider", location.provider)
-            put("timestamp", location.time)
-            put("isTemp", isTemp)
+            put("accuracy", location.accuracy.toDouble())
+            put("altitude", altitude)
+            put("speed", speed)
+            put("timestamp", location.time.toString())
+            put("geopoint", String.format(Locale.US, "%.6f,%.6f", lat, lng))
+            put("gcoord", "GCJ02")
+            put("hasPermission", true)
+            put("isEnable", true)
+            put("locationType", "new")
+            // 行政区字段先占位，逆地理回填后再回调，保证字段结构始终一致。
+            put("state", "")
+            put("city", "")
+            put("district", "")
+            put("street", "")
+            put("streetNum", "")
         }
 
-        if (!isTemp) {
-            isCallbackInvoked = true
+        // needAddress 三态：不传 -> 省/市/区；true -> 完整地址；false -> 仅坐标。
+        val needAddress = currentParams?.get("needAddress") as? Boolean
+
+        isCallbackInvoked = true
+        release()
+        if (needAddress == false) {
             saveCache(result)
-            release() // 满足精度后立即释放，停止所有定位监听，避免无效回调
+            callbackSuccess(result)
+            return
         }
 
-        callbackSuccess(result)
+        reverseGeocodeAsync(location.latitude, location.longitude) { address ->
+            fillAddress(result, address, includeStreet = needAddress == true)
+            saveCache(result)
+            callbackSuccess(result)
+        }
     }
 
-    // ===================== 工具 & 过滤逻辑【全量优化】 =====================
-    /** 修复6：收紧有效坐标判断，过滤300米以上的无效模糊定位 */
+    private fun reverseGeocodeAsync(
+        queryLat: Double,
+        queryLng: Double,
+        onDone: (Address?) -> Unit
+    ) {
+        val gc = geocoder
+        if (gc == null || !Geocoder.isPresent()) {
+            onDone(null)
+            return
+        }
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            try {
+                gc.getFromLocation(queryLat, queryLng, 1) { list ->
+                    onDone(list.firstOrNull())
+                }
+                return
+            } catch (e: Exception) {
+                Log.w(TAG, "geocoder async failed: $e")
+            }
+        }
+
+        workerHandler.post {
+            val address = try {
+                @Suppress("DEPRECATION")
+                gc.getFromLocation(queryLat, queryLng, 1)?.firstOrNull()
+            } catch (e: Exception) {
+                Log.w(TAG, "geocoder sync failed: $e")
+                null
+            }
+            onDone(address)
+        }
+    }
+
+    private fun fillAddress(result: JSONObject, address: Address?, includeStreet: Boolean) {
+        address ?: return
+        try {
+            result.put("state", address.adminArea ?: "")
+            result.put("city", address.locality ?: address.subAdminArea ?: "")
+            result.put("district", address.subLocality ?: "")
+            if (!includeStreet) return
+            val streetNum = address.subThoroughfare.orEmpty()
+            val streetName = address.thoroughfare.orEmpty()
+            val featureName = address.featureName.orEmpty()
+            val street = when {
+                streetName.isNotEmpty() && streetNum.isNotEmpty() -> streetName + streetNum
+                streetName.isNotEmpty() -> streetName
+                featureName.isNotEmpty() -> featureName
+                else -> address.getAddressLine(0).orEmpty()
+            }
+            result.put("street", street)
+            result.put("streetNum", streetNum)
+        } catch (_: Exception) {}
+    }
+
+    private fun buildEmptyResult(
+        locationType: String,
+        hasPermission: Boolean,
+        isEnable: Boolean
+    ): JSONObject {
+        return JSONObject().apply {
+            put("latitude", 0.0)
+            put("longitude", 0.0)
+            put("accuracy", 0.0)
+            put("altitude", 0.0)
+            put("speed", -1)
+            put("timestamp", System.currentTimeMillis().toString())
+            put("geopoint", "0.000000,0.000000")
+            put("gcoord", "GCJ02")
+            put("hasPermission", hasPermission)
+            put("isEnable", isEnable)
+            put("locationType", locationType)
+            put("state", "")
+            put("city", "")
+            put("district", "")
+            put("street", "")
+            put("streetNum", "")
+        }
+    }
+
+    // ===================== 工具 & 过滤 =====================
+    /**
+     * 有效坐标标准：
+     *  - 非 (0,0) 空坐标；
+     *  - 精度在 (0, 300m] 之间，避免返回极度模糊的定位；
+     *  - 时间戳不超过 5 分钟，避免使用陈旧坐标。
+     */
     private fun isValidLocation(loc: Location?): Boolean {
         return loc != null &&
                 loc.latitude != 0.0 &&
                 loc.longitude != 0.0 &&
                 loc.accuracy > 0f &&
-                loc.accuracy <= 300f && // 过滤300米以上的无效坐标
-                System.currentTimeMillis() - loc.time < TimeUnit.MINUTES.toMillis(5) // 过滤5分钟以上的过期坐标
+                loc.accuracy <= 300f &&
+                System.currentTimeMillis() - loc.time < TimeUnit.MINUTES.toMillis(5)
     }
 
     private fun isLocationEnabled(): Boolean {
@@ -267,25 +447,28 @@ class QXLocationManager private constructor(context: Context) {
                 lm.isProviderEnabled(LocationManager.NETWORK_PROVIDER)
     }
 
-    /** 修复7：完善AGPS配置，GPS冷启动秒定，搜星成功率翻倍 */
+    /**
+     * 触发 AGPS 辅助定位，加速 GPS 冷启动。
+     * 这些 extra command 只有部分 ROM 支持，调用失败直接吞掉即可。
+     */
     private fun refreshAGPS() {
         try {
             val lm = locationManager ?: return
-            // 注入星历数据 + 时间同步
             lm.sendExtraCommand(LocationManager.GPS_PROVIDER, "force_xtra_injection", null)
             lm.sendExtraCommand(LocationManager.GPS_PROVIDER, "force_time_injection", null)
-            // 关键补充：启用AGPS辅助定位模式，必须配置！
             lm.sendExtraCommand(LocationManager.GPS_PROVIDER, "set_aiding_mode", Bundle().apply {
-                putInt("aiding_mode", 1) // 1=启用AGPS，0=禁用
+                putInt("aiding_mode", 1)
             })
         } catch (_: Exception) {}
     }
 
     private fun startTimeout() {
         timeoutRunnable = Runnable {
-            bestLocation?.let {
+            if (hasFreshLocation) bestLocation?.let {
                 processLocation(it)
-            } ?: readCache()
+            } else {
+                readCache()
+            }
         }
         mainHandler.postDelayed(timeoutRunnable!!, timeout)
     }
@@ -294,18 +477,29 @@ class QXLocationManager private constructor(context: Context) {
         sharedPrefs?.edit()?.putString(LocationConstants.SCC_LOCATION_POSITIONING_CACHE, json.toString())?.apply()
     }
 
-    /** 修复8：缓存增加过期+精度过滤，杜绝返回无效老坐标 */
+    /**
+     * 超时兜底：读取本地缓存。
+     * 缓存必须同时满足「5 分钟内」+「精度 ≤ 100m」才返回，否则按超时失败处理。
+     */
     private fun readCache() {
-        val cacheStr = sharedPrefs?.getString(LocationConstants.SCC_LOCATION_POSITIONING_CACHE, null) ?: return
+        val cacheStr = sharedPrefs?.getString(LocationConstants.SCC_LOCATION_POSITIONING_CACHE, null)
+        if (cacheStr.isNullOrEmpty()) {
+            callbackError(LocationConstants.ERROR_LOCATION_TIMEOUT, LocationConstants.LOCATION_TIMEOUT_MSG)
+            return
+        }
         try {
             val cache = JSONObject(cacheStr)
-            val cacheTime = cache.optLong("timestamp", 0)
+            // 兼容历史缓存：timestamp 可能是 Long，也可能是字符串。
+            val cacheTime = cache.optLong("timestamp", cache.optString("timestamp", "0").toLongOrNull() ?: 0)
             val cacheAccuracy = cache.optDouble("accuracy", 300.0)
-            // 缓存有效期：5分钟 + 精度≤100米，满足才返回
             if (System.currentTimeMillis() - cacheTime < TimeUnit.MINUTES.toMillis(5) && cacheAccuracy <= 100) {
+                cache.put("locationType", "cache")
+                cache.put("hasPermission", hasLocationPermission())
+                cache.put("isEnable", isLocationEnabled())
+                if (isCallbackInvoked) return
+                isCallbackInvoked = true
                 callbackSuccess(cache)
             } else {
-                // 缓存过期/无效，返回定位超时错误
                 callbackError(LocationConstants.ERROR_LOCATION_TIMEOUT, LocationConstants.LOCATION_TIMEOUT_MSG)
             }
         } catch (_: Exception) {
@@ -319,16 +513,33 @@ class QXLocationManager private constructor(context: Context) {
         } catch (_: Exception) {}
     }
 
+    /**
+     * 失败统一走 onSuccess 返回 locationType=failure 的完整结构，
+     * 与 iOS / handlePermissionDenied 保持一致；前端用 locationType / hasPermission / isEnable 判分支。
+     */
     private fun callbackError(code: Int, msg: String) {
         if (isCallbackInvoked) return
         isCallbackInvoked = true
-        locationCallback?.onError(gson.toJson(mapOf("code" to code, "message" to msg)))
+        val failure = buildEmptyResult(
+            locationType = "failure",
+            hasPermission = hasLocationPermission(),
+            isEnable = isLocationEnabled()
+        ).apply {
+            put("code", code)
+            put("msg", msg)
+        }
+        try {
+            locationCallback?.onSuccess(failure)
+        } catch (_: Exception) {}
     }
 
     private fun clear() {
+        release()
         isCallbackInvoked = false
         bestLocation = null
-        locationListeners.clear()
+        hasFreshLocation = false
+        targetAccuracy = LocationConstants.DEFAULT_ACCURACY
+        timeout = LocationConstants.DEFAULT_TIMEOUT.toLong()
     }
 
     fun release() {
@@ -342,18 +553,23 @@ class QXLocationManager private constructor(context: Context) {
 }
 
 object LocationConstants {
-    // 缓存 Key
+    // SharedPreferences Key
     const val SCC_LOCATION_POSITIONING_CACHE = "SCCLocationPositioningCache"
-    // 默认配置 微调优化
-    const val DEFAULT_ACCURACY = 50          // 米，合理阈值
-    const val DEFAULT_TIMEOUT = 8000         // ms，8秒足够GPS冷启动
-    // 权限
+    const val KEY_PERMISSION_REQUESTED = "hasRequestedLocationPermission"
+
+    // 默认定位参数：优先首包速度；业务需要更高精度时可由前端显式传 accuracy/timeout。
+    const val DEFAULT_ACCURACY = 80
+    const val DEFAULT_TIMEOUT = 6000
+
+    // 权限请求码
     const val PERMISSION_REQUEST_CODE = 1001
-    // 错误码 新增
+
+    // 业务错误码（与前端 / iOS 约定）
     const val ERROR_PERMISSION_DENIED = 1002
     const val ERROR_LOCATION_SERVICE_DISABLED = 1007
-    const val ERROR_LOCATION_TIMEOUT = 1008  // 定位超时/无有效缓存
-    // 文案 新增
+    const val ERROR_LOCATION_TIMEOUT = 1008
+
+    // 失败文案
     const val PERMISSION_DENIED_MSG = "定位权限被拒绝，请在系统设置中开启"
     const val LOCATION_SERVICE_DISABLED_MSG = "系统定位服务未开启，请打开 GPS / 网络定位"
     const val LOCATION_TIMEOUT_MSG = "定位超时，暂无有效定位信息"

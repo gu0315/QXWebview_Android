@@ -9,6 +9,8 @@
 
     <!-- 相机权限，用于二维码扫描 -->
     <uses-permission android:name="android.permission.CAMERA" />
+    <!-- 扫码成功短振动（与 iOS 反馈一致） -->
+    <uses-permission android:name="android.permission.VIBRATE" />
     <!-- Android 12+ 蓝牙权限 -->
     <uses-permission android:name="android.permission.BLUETOOTH_SCAN" />
     <uses-permission android:name="android.permission.BLUETOOTH_CONNECT" />
@@ -27,6 +29,32 @@
         <package android:name="com.baidu.BaiduMap" />
         <package android:name="com.tencent.map" />
         <package android:name="com.google.android.apps.maps" />
+
+        <!-- openUrl：浏览器 / 拨号 / 邮件 等 ACTION_VIEW 场景的包可见性 -->
+        <intent>
+            <action android:name="android.intent.action.VIEW" />
+            <data android:scheme="http" />
+        </intent>
+        <intent>
+            <action android:name="android.intent.action.VIEW" />
+            <data android:scheme="https" />
+        </intent>
+        <intent>
+            <action android:name="android.intent.action.DIAL" />
+            <data android:scheme="tel" />
+        </intent>
+        <intent>
+            <action android:name="android.intent.action.VIEW" />
+            <data android:scheme="tel" />
+        </intent>
+        <intent>
+            <action android:name="android.intent.action.SENDTO" />
+            <data android:scheme="mailto" />
+        </intent>
+        <intent>
+            <action android:name="android.intent.action.VIEW" />
+            <data android:scheme="mailto" />
+        </intent>
     </queries>
 
     <application>
@@ -43,5 +71,23 @@
             android:exported="false"
             android:screenOrientation="portrait"
             android:theme="@style/Theme.AppCompat.Light.NoActionBar" />
+
+        <!-- 选图/拍照中转Activity（无 UI，透明） -->
+        <activity
+            android:name="com.jd.plugins.ImagePickerActivity"
+            android:exported="false"
+            android:configChanges="orientation|screenSize|keyboardHidden"
+            android:theme="@style/Theme.QX.Translucent" />
+
+        <!-- SDK 自带 FileProvider（拍照临时文件），接入方无需配置 -->
+        <provider
+            android:name="com.jd.plugins.QXFileProvider"
+            android:authorities="${applicationId}.qxfileprovider"
+            android:exported="false"
+            android:grantUriPermissions="true">
+            <meta-data
+                android:name="android.support.FILE_PROVIDER_PATHS"
+                android:resource="@xml/qx_file_paths" />
+        </provider>
     </application>
 </manifest>
