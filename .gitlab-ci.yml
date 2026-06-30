@@ -1,4 +1,4 @@
-image: ghcr.io/cirruslabs/android-sdk:latest
+image: cimg/android:2025.06.1
 
 stages:
   - verify
