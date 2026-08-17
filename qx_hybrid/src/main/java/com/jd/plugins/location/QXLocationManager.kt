@@ -286,7 +286,7 @@ class QXLocationManager private constructor(context: Context) {
         // 秒回优化：若预热到的 lastKnown 足够新鲜(1 分钟内)且精度达标，直接返回，
         // 不再等实时定位——用户刚用过地图类 App 或被动点很热时，这里能做到近乎瞬时。
         bestLocation?.let {
-            if (System.currentTimeMillis() - it.time < LocationConstants.FRESH_CACHE_WINDOW &&
+            if (isFresh(it.time, LocationConstants.FRESH_CACHE_WINDOW) &&
                 it.accuracy <= targetAccuracy
             ) {
                 processLocation(it)
@@ -325,7 +325,7 @@ class QXLocationManager private constructor(context: Context) {
             // 临时结果优先“先给坐标”，允许精度比正式门槛稍宽一些，最终结果仍由实时定位兜底。
             // 弱信号下放宽时效与精度上限，让超时时更容易兜到 lastKnown，而不是直接判失败。
             .filter {
-                System.currentTimeMillis() - it.time < TimeUnit.MINUTES.toMillis(5) &&
+                isFresh(it.time, TimeUnit.MINUTES.toMillis(5)) &&
                         it.accuracy <= maxOf(targetAccuracy, 150)
             }
             .maxByOrNull { providerWeight(it) }
@@ -358,7 +358,7 @@ class QXLocationManager private constructor(context: Context) {
             .mapNotNull { safeLastKnownLocation(it) }
             .filter {
                 it.latitude != 0.0 && it.longitude != 0.0 && it.accuracy > 0f &&
-                        System.currentTimeMillis() - it.time < TimeUnit.MINUTES.toMillis(30)
+                        isFresh(it.time, TimeUnit.MINUTES.toMillis(30))
             }
             .maxByOrNull { providerWeight(it) }
     }
@@ -640,13 +640,23 @@ class QXLocationManager private constructor(context: Context) {
      *  - 精度在 (0, 精度上限] 之间（精确定位 300m，粗略定位放宽到公里级）；
      *  - 时间戳不超过 5 分钟，避免使用陈旧坐标。
      */
+    /**
+     * 时间戳新鲜度判断。必须带下界：age 为负说明定位时间戳晚于系统时间
+     * （时钟漂移 / GNSS 与系统时间不同步），这种点若判成“新鲜”，会被永久当作可秒回，
+     * 位置就再也不更新了。异常时宁可放弃缓存去走实时定位。
+     */
+    private fun isFresh(time: Long, window: Long): Boolean {
+        val age = System.currentTimeMillis() - time
+        return age in 0 until window
+    }
+
     private fun isValidLocation(loc: Location?): Boolean {
         return loc != null &&
                 loc.latitude != 0.0 &&
                 loc.longitude != 0.0 &&
                 loc.accuracy > 0f &&
                 loc.accuracy <= maxAcceptableAccuracy() &&
-                System.currentTimeMillis() - loc.time < TimeUnit.MINUTES.toMillis(5)
+                isFresh(loc.time, TimeUnit.MINUTES.toMillis(5))
     }
 
     /** 走 isProviderUsable 而非直接 isProviderEnabled：部分机型不存在某个 provider 时后者会抛异常。 */
@@ -724,7 +734,7 @@ class QXLocationManager private constructor(context: Context) {
             // 兼容历史缓存：timestamp 可能是 Long，也可能是字符串。
             val cacheTime = cache.optLong("timestamp", cache.optString("timestamp", "0").toLongOrNull() ?: 0)
             val cacheAccuracy = cache.optDouble("accuracy", 300.0)
-            if (System.currentTimeMillis() - cacheTime < TimeUnit.MINUTES.toMillis(5) && cacheAccuracy <= maxAcceptableAccuracy().toDouble()) {
+            if (isFresh(cacheTime, TimeUnit.MINUTES.toMillis(5)) && cacheAccuracy <= maxAcceptableAccuracy().toDouble()) {
                 cache.put("locationType", "cache")
                 cache.put("hasPermission", hasLocationPermission())
                 cache.put("isEnable", isLocationEnabled())
