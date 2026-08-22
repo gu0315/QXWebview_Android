@@ -41,6 +41,8 @@ import com.google.zxing.LuminanceSource
 import com.google.zxing.MultiFormatReader
 import com.google.zxing.NotFoundException
 import com.google.zxing.RGBLuminanceSource
+import com.google.zxing.Reader
+import com.google.zxing.Result
 import com.google.zxing.ResultPoint
 import com.google.zxing.common.GlobalHistogramBinarizer
 import com.google.zxing.common.HybridBinarizer
@@ -48,12 +50,16 @@ import com.jd.plugins.ClosureRegistry
 import com.jd.plugins.QXBridgeErrorCode
 import com.journeyapps.barcodescanner.BarcodeCallback
 import com.journeyapps.barcodescanner.BarcodeResult
+import com.journeyapps.barcodescanner.CameraPreview
 import com.journeyapps.barcodescanner.CaptureManager
 import com.journeyapps.barcodescanner.DecoratedBarcodeView
-import com.journeyapps.barcodescanner.DefaultDecoderFactory
+import com.journeyapps.barcodescanner.Decoder
+import com.journeyapps.barcodescanner.DecoderFactory
 import com.journeyapps.barcodescanner.Size
+import com.journeyapps.barcodescanner.camera.CameraSettings
 import com.energy.qx_hybrid.R as QxR
 import org.json.JSONObject
+import java.util.EnumMap
 
 class QRScannerActivity : AppCompatActivity() {
 
@@ -102,7 +108,7 @@ class QRScannerActivity : AppCompatActivity() {
 
     companion object {
         const val NAME = "QRScannerActivity"
-        private const val SCAN_REGION_RATIO = 0.65f
+        private const val SCAN_REGION_RATIO = 0.8f
         private const val MASK_ALPHA = 153 // 0.6 * 255
         private const val BOTTOM_BUTTON_DP = 56
         private const val BOTTOM_MARGIN_DP = 30f
@@ -168,8 +174,15 @@ class QRScannerActivity : AppCompatActivity() {
             captureManager = CaptureManager(this, decoratedBarcodeView)
             captureManager?.initializeFromIntent(intent, savedInstanceState)
 
-            decoratedBarcodeView.barcodeView.decoderFactory =
-                DefaultDecoderFactory(listOf(BarcodeFormat.QR_CODE))
+            // 必须在 resume() 之前配置：库默认是 FOCUS_MODE_AUTO + 每 2s 触发一次对焦，
+            // 近距离贴桩扫小码时容易长时间虚焦，改连续对焦并把对焦/测光锁到画面中心。
+            decoratedBarcodeView.barcodeView.cameraSettings = CameraSettings().apply {
+                isAutoFocusEnabled = true
+                isContinuousFocusEnabled = true
+                isMeteringEnabled = true
+            }
+            decoratedBarcodeView.barcodeView.decoderFactory = LiveQrDecoderFactory()
+            decoratedBarcodeView.barcodeView.addStateListener(previewStateListener)
 
             decoratedBarcodeView.viewFinder.setMaskColor(Color.argb(MASK_ALPHA, 0, 0, 0))
             decoratedBarcodeView.viewFinder.setLaserVisibility(false)
@@ -178,13 +191,10 @@ class QRScannerActivity : AppCompatActivity() {
 
             chromeOverlay.bind(decoratedBarcodeView.barcodeView)
 
-            decoratedBarcodeView.post {
-                val w = decoratedBarcodeView.width
-                if (w > 0) {
-                    val side = (w * SCAN_REGION_RATIO).toInt()
-                    decoratedBarcodeView.barcodeView.setFramingRectSize(Size(side, side))
-                }
-            }
+            // setFramingRectSize 只写字段、不会触发重算，一旦晚于相机预览就绪就不生效（取景框和
+            // 解码区会退回库默认值）。预览是全屏的，这里直接按屏幕宽度算，保证在 resume 之前设好。
+            val side = (resources.displayMetrics.widthPixels * SCAN_REGION_RATIO).toInt()
+            decoratedBarcodeView.barcodeView.setFramingRectSize(Size(side, side))
 
             decoratedBarcodeView.decodeContinuous(barcodeCallback)
             captureManager?.onResume()
@@ -203,6 +213,59 @@ class QRScannerActivity : AppCompatActivity() {
         }
 
         override fun possibleResultPoints(resultPoints: List<ResultPoint>) {}
+    }
+
+    /** 排查用：预览分辨率与实际解码裁剪区太小是扫不出码的常见原因 */
+    private val previewStateListener = object : CameraPreview.StateListener {
+        override fun previewSized() {
+            val view = decoratedBarcodeView.barcodeView
+            Log.d(
+                NAME,
+                "预览就绪 framingRect=${view.framingRect} previewFramingRect=${view.previewFramingRect}",
+            )
+        }
+
+        override fun previewStarted() {
+            Log.d(NAME, "预览开始")
+        }
+
+        override fun previewStopped() {}
+
+        override fun cameraError(error: Exception?) {
+            Log.e(NAME, "相机错误", error)
+        }
+
+        override fun cameraClosed() {}
+    }
+
+    /**
+     * 实时解码工厂：与相册解码保持同样的容错度（TRY_HARDER + 多二值化 + 反色）。
+     * 库自带的 [com.journeyapps.barcodescanner.DefaultDecoderFactory] 只做一次 HybridBinarizer，
+     * 遇到反色码、弱对比、反光的桩码时会一直识别不出，而同一张图存到相册反而能解出。
+     */
+    private class LiveQrDecoderFactory : DecoderFactory {
+        override fun createDecoder(baseHints: MutableMap<DecodeHintType, *>): Decoder {
+            val hints = EnumMap<DecodeHintType, Any>(DecodeHintType::class.java)
+            hints.putAll(baseHints)
+            hints[DecodeHintType.POSSIBLE_FORMATS] = listOf(BarcodeFormat.QR_CODE)
+            hints[DecodeHintType.TRY_HARDER] = true
+            return MultiStrategyDecoder(MultiFormatReader().apply { setHints(hints) })
+        }
+    }
+
+    /** 同一帧依次尝试：Hybrid → GlobalHistogram → 反色 Hybrid */
+    private class MultiStrategyDecoder(reader: Reader) : Decoder(reader) {
+        private var frameCount = 0
+
+        override fun decode(source: LuminanceSource): Result? {
+            frameCount++
+            if (frameCount % 30 == 0) {
+                Log.d(NAME, "实时解码中 frames=$frameCount cropSize=${source.width}x${source.height}")
+            }
+            decode(BinaryBitmap(HybridBinarizer(source)))?.let { return it }
+            decode(BinaryBitmap(GlobalHistogramBinarizer(source)))?.let { return it }
+            return decode(BinaryBitmap(HybridBinarizer(source.invert())))
+        }
     }
 
     private fun createScannerLayout(): View {
