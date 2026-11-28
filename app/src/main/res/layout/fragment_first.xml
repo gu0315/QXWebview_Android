@@ -81,6 +81,21 @@
             android:layout_marginTop="24dp"
             android:text="进入 H5" />
 
+        <!-- 快捷入口:一键进入线上 fr H5(回归测试用) -->
+        <Button
+            android:id="@+id/button_enter_fr_charge"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="12dp"
+            android:text="进入充电 H5(fr-charge-web)" />
+
+        <Button
+            android:id="@+id/button_enter_fr_home_charge"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="12dp"
+            android:text="进入家充 H5(fr-home-charge-web)" />
+
 <!--        <Button-->
 <!--            android:id="@+id/button_test"-->
 <!--            android:layout_width="match_parent"-->

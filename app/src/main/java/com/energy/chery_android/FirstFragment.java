@@ -24,6 +24,12 @@ public class FirstFragment extends Fragment {
 
     private static final String BRIDGE_TEST_URL = "file:///android_asset/bridge_test.html";
     private static final String DEFAULT_H5_URL = "https://fr-home-charge-web.cheryge.com/";
+    // 快捷入口:线上 fr 充电 / 家充 H5(回归测试用)
+    private static final String FR_CHARGE_H5_URL = "https://fr-charge-web.cheryge.com";
+    private static final String FR_HOME_CHARGE_H5_URL = "https://fr-home-charge-web.cheryge.com/";
+    // 记住上次输入的手机号(不写死默认号码:fr 线上 H5 会用它去生产环境登录)
+    private static final String PREFS_DEMO = "qx_demo";
+    private static final String KEY_LAST_PHONE = "last_phone";
 
     private FragmentFirstBinding binding;
     private final List<View> vehicleRows = new ArrayList<>();
@@ -49,6 +55,19 @@ public class FirstFragment extends Fragment {
         binding.buttonAddVehicle.setOnClickListener(v -> addVehicleRow());
 
         binding.buttonEnterH5.setOnClickListener(v -> enterH5());
+
+        // 快捷入口 + 自动填入上次的手机号
+        binding.editPhone.setText(requireContext()
+                .getSharedPreferences(PREFS_DEMO, android.content.Context.MODE_PRIVATE)
+                .getString(KEY_LAST_PHONE, ""));
+        binding.buttonEnterFrCharge.setOnClickListener(v -> {
+            binding.editUrl.setText(FR_CHARGE_H5_URL);
+            enterH5();
+        });
+        binding.buttonEnterFrHomeCharge.setOnClickListener(v -> {
+            binding.editUrl.setText(FR_HOME_CHARGE_H5_URL);
+            enterH5();
+        });
 
 //        binding.buttonTest.setOnClickListener(v -> {
 //            BridgeHostManager.init();
@@ -102,6 +121,10 @@ public class FirstFragment extends Fragment {
             }
             vehicles.add(new UserSession.Vehicle(vin, mac));
         }
+
+        // 记住手机号,下次打开自动填入
+        requireContext().getSharedPreferences(PREFS_DEMO, android.content.Context.MODE_PRIVATE)
+                .edit().putString(KEY_LAST_PHONE, phone).apply();
 
         // 写入会话，供 H5 通过桥接读取
         UserSession.getInstance().update(phone, vehicles);

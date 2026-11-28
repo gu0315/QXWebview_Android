@@ -35,6 +35,41 @@ object JDBridgeManager {
 
     var webDebug = false
 
+    // region 全局配置(新增,默认值 = 原有行为,已接入宿主不设置则无任何变化)
+
+    /**
+     * 可信域名。默认空 = 不限制(原有行为)。
+     * 非空时:当前页面 host 不在列表内的桥接调用会被拒绝(错误码 1006);支持子域名
+     * (配 "cheryge.com" 可匹配 "a.cheryge.com",也可写 "*.cheryge.com"),本地 file:// 页面始终放行;
+     * 内部 _jdbridge 通道(桥初始化、JS 回包)不受影响。
+     * 注意:Android 的 addJavascriptInterface 无法区分调用来自哪个 frame,按主框架 URL 判断。
+     */
+    @JvmStatic
+    var trustedHosts: List<String> = emptyList()
+
+    /** 是否打印桥接调用日志(Logcat TAG = QXBridge)。默认 false(原有行为)。 */
+    @JvmStatic
+    var bridgeLogEnabled = false
+
+    internal fun isHostTrusted(url: String?): Boolean {
+        val hosts = trustedHosts
+        if (hosts.isEmpty()) return true
+        if (url.isNullOrEmpty()) return false
+        val uri = try {
+            android.net.Uri.parse(url)
+        } catch (e: Exception) {
+            return false
+        }
+        if (uri.scheme.equals("file", ignoreCase = true)) return true
+        val host = uri.host?.lowercase() ?: return false
+        return hosts.any { raw ->
+            val entry = raw.trim().lowercase().removePrefix("*.")
+            entry.isNotEmpty() && (host == entry || host.endsWith(".$entry"))
+        }
+    }
+
+    // endregion
+
     private val mFnClassMap: MutableMap<String, Class<out IBridgePlugin>> by lazy {
         HashMap<String, Class<out IBridgePlugin>>()
     }

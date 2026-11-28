@@ -56,6 +56,11 @@ class JDBridge(val webView: IBridgeWebView) : IProxy {
 
         private const val TAG = "${MODULE_TAG}-JDBridge"
 
+        /** 内部通道(桥初始化、JS 回包),任何配置下都不拦 */
+        private const val INTERNAL_PLUGIN_NAME = "_jdbridge"
+        /** 页面未授权调用(新增错误码,与 QXBridgeErrorCode.FORBIDDEN 一致) */
+        private const val ERROR_CODE_FORBIDDEN = 1006
+        private const val BRIDGE_LOG_TAG = "QXBridge"
     }
 
     override val name: String
@@ -252,6 +257,52 @@ class JDBridge(val webView: IBridgeWebView) : IProxy {
         dispatchStartupJsCall()
     }
 
+    // region 可信域名 / 调用日志(新增)
+    // 默认配置(trustedHosts 为空、日志关)下:不读 URL、不切线程、不打日志,原有流程不变。
+
+    /** JavascriptInterface 跑在 JavaBridge 线程,WebView.getUrl 必须在主线程读;仅配置了可信域名时才会走到这里 */
+    private fun currentPageUrlOnMain(): String? {
+        if (android.os.Looper.myLooper() == android.os.Looper.getMainLooper()) {
+            return webView.getUrl()
+        }
+        var url: String? = null
+        val latch = java.util.concurrent.CountDownLatch(1)
+        webView.runOnMain(Runnable {
+            try {
+                url = webView.getUrl()
+            } finally {
+                latch.countDown()
+            }
+        })
+        latch.await(500, java.util.concurrent.TimeUnit.MILLISECONDS)
+        return url
+    }
+
+    /** 拒绝原因;null = 放行 */
+    private fun checkCallAllowed(pluginName: String?): String? {
+        if (pluginName == INTERNAL_PLUGIN_NAME) return null
+        if (JDBridgeManager.trustedHosts.isEmpty()) return null
+        val url = currentPageUrlOnMain()
+        if (JDBridgeManager.isHostTrusted(url)) return null
+        val host = try {
+            android.net.Uri.parse(url ?: "").host
+        } catch (e: Exception) {
+            null
+        }
+        return "页面 ${host ?: "(unknown)"} 不在可信域名内"
+    }
+
+    private fun logBridgeCall(pluginName: String?, action: String?, rejectReason: String?) {
+        if (!JDBridgeManager.bridgeLogEnabled || pluginName == INTERNAL_PLUGIN_NAME) return
+        Log.d(BRIDGE_LOG_TAG, "$pluginName.$action" + (rejectReason?.let { " 拒绝: $it" } ?: ""))
+    }
+
+    /** 与 QXBridgeError 信封格式一致:{code, message, success:false},code 1006 = 页面未授权 */
+    private fun forbiddenMessage(reason: String): String =
+        JSONObject().put("code", ERROR_CODE_FORBIDDEN).put("message", reason).put("success", false).toString()
+
+    // endregion
+
     private fun getPlugin(pluginName: String?): IBridgePlugin? {
         val defaultPlugin = nativeDefaultPlugin
         var plugin: IBridgePlugin? = null
@@ -297,6 +348,13 @@ class JDBridge(val webView: IBridgeWebView) : IProxy {
         try {
             if (action.isNullOrEmpty()){
                 directRespToWeb(callbackName,callbackId, STATUS_NOT_FOUND,null, MSG_ACTION_NOT_FOUND)
+            }
+            // 新增:可信域名检查 + 调用日志(默认配置下放行、不打日志)
+            val rejectReason = checkCallAllowed(pluginName)
+            logBridgeCall(pluginName, action, rejectReason)
+            if (rejectReason != null) {
+                directRespToWeb(callbackName, callbackId, STATUS_ERROR, null, forbiddenMessage(rejectReason))
+                return
             }
             val plugin = getPlugin(pluginName)
             if (plugin == null) {
@@ -369,6 +427,13 @@ class JDBridge(val webView: IBridgeWebView) : IProxy {
         val callbackId = request.callbackId
         logD("_callNative -> plugin:$pluginName, action:$action, callbackId:$callbackId, params:$params")
         try {
+            // 新增:可信域名检查 + 调用日志(默认配置下放行、不打日志)
+            val rejectReason = checkCallAllowed(pluginName)
+            logBridgeCall(pluginName, action, rejectReason)
+            if (rejectReason != null) {
+                respondToWeb(callbackId, STATUS_ERROR, null, forbiddenMessage(rejectReason))
+                return
+            }
             val plugin = getPlugin(pluginName)
             if (plugin == null) {
                 logD("_callNative -> No native plugin found can process this calling of $pluginName")

@@ -91,7 +91,30 @@ open class QXWebViewActivity : AppCompatActivity() {
         const val EXTRA_IMMERSIVE = "extra_immersive"
         const val EXTRA_SHOW_NAV_BAR = "extra_show_nav_bar"
         const val EXTRA_NAV_TITLE = "extra_nav_title"
+
+        // region 网页能力开关(新增,默认 false = 原有行为;新宿主按需开启,需在打开容器前设置)
+
+        /** 网页 <input type=file> 选择文件(系统文件选择器)。默认 false:原有行为(点了无反应) */
+        @JvmStatic
+        var enableWebFileChooser = false
+
+        /** 网页 navigator.geolocation 定位授权(按需申请定位权限)。默认 false:原有行为(网页定位失败) */
+        @JvmStatic
+        var enableWebGeolocation = false
+
+        /** 网页下载链接交给系统(浏览器 / 下载器)处理。默认 false:原有行为(点了无反应) */
+        @JvmStatic
+        var enableWebDownload = false
+
+        private const val REQ_WEB_FILE_CHOOSER = 0x5E01
+        private const val REQ_WEB_GEOLOCATION = 0x5E02
+
+        // endregion
     }
+
+    private var pendingFileChooserCallback: android.webkit.ValueCallback<Array<Uri>>? = null
+    private var pendingGeolocationOrigin: String? = null
+    private var pendingGeolocationCallback: android.webkit.GeolocationPermissions.Callback? = null
 
     private lateinit var root: FrameLayout
     protected lateinit var webView: JDWebView
@@ -190,6 +213,7 @@ open class QXWebViewActivity : AppCompatActivity() {
         setupUA()
         setupWebChromeClient()
         setupWebViewClient()
+        setupWebDownload()
         root.addView(webView, FrameLayout.LayoutParams(
             FrameLayout.LayoutParams.MATCH_PARENT,
             FrameLayout.LayoutParams.MATCH_PARENT
@@ -325,8 +349,97 @@ open class QXWebViewActivity : AppCompatActivity() {
                 super.onReceivedTitle(view, title)
                 this@QXWebViewActivity.onReceivedTitle(title)
             }
+
+            // 新增:开关关闭时走父类默认实现,与未重写时行为一致
+            @RequiresApi(Build.VERSION_CODES.LOLLIPOP)
+            override fun onShowFileChooser(
+                webView: WebView?,
+                filePathCallback: android.webkit.ValueCallback<Array<Uri>>?,
+                fileChooserParams: FileChooserParams?
+            ): Boolean {
+                if (!enableWebFileChooser || filePathCallback == null || fileChooserParams == null) {
+                    return super.onShowFileChooser(webView, filePathCallback, fileChooserParams)
+                }
+                return this@QXWebViewActivity.openWebFileChooser(filePathCallback, fileChooserParams)
+            }
+
+            override fun onGeolocationPermissionsShowPrompt(
+                origin: String?,
+                callback: android.webkit.GeolocationPermissions.Callback?
+            ) {
+                if (!enableWebGeolocation || callback == null) {
+                    super.onGeolocationPermissionsShowPrompt(origin, callback)
+                    return
+                }
+                this@QXWebViewActivity.handleWebGeolocationPrompt(origin, callback)
+            }
         }
     }
+
+    // region 网页文件选择 / 定位 / 下载(新增,均受 companion 开关控制,默认关闭)
+
+    @RequiresApi(Build.VERSION_CODES.LOLLIPOP)
+    private fun openWebFileChooser(
+        callback: android.webkit.ValueCallback<Array<Uri>>,
+        params: WebChromeClient.FileChooserParams
+    ): Boolean {
+        // 上一次选择还没回来就又触发:先结束上一次,避免 WebView 卡在等待状态
+        pendingFileChooserCallback?.onReceiveValue(null)
+        pendingFileChooserCallback = callback
+        return try {
+            @Suppress("DEPRECATION")
+            startActivityForResult(params.createIntent(), REQ_WEB_FILE_CHOOSER)
+            true
+        } catch (e: ActivityNotFoundException) {
+            pendingFileChooserCallback = null
+            callback.onReceiveValue(null)
+            false
+        }
+    }
+
+    @Deprecated("Deprecated in Java")
+    @Suppress("DEPRECATION")
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode == REQ_WEB_FILE_CHOOSER && Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
+            val callback = pendingFileChooserCallback ?: return
+            pendingFileChooserCallback = null
+            callback.onReceiveValue(WebChromeClient.FileChooserParams.parseResult(resultCode, data))
+        }
+    }
+
+    private fun hasLocationPermission(): Boolean =
+        androidx.core.content.ContextCompat.checkSelfPermission(this, android.Manifest.permission.ACCESS_FINE_LOCATION) ==
+            android.content.pm.PackageManager.PERMISSION_GRANTED ||
+            androidx.core.content.ContextCompat.checkSelfPermission(this, android.Manifest.permission.ACCESS_COARSE_LOCATION) ==
+            android.content.pm.PackageManager.PERMISSION_GRANTED
+
+    private fun handleWebGeolocationPrompt(origin: String?, callback: android.webkit.GeolocationPermissions.Callback) {
+        if (hasLocationPermission()) {
+            callback.invoke(origin, true, false)
+            return
+        }
+        pendingGeolocationOrigin = origin
+        pendingGeolocationCallback = callback
+        androidx.core.app.ActivityCompat.requestPermissions(
+            this,
+            arrayOf(android.Manifest.permission.ACCESS_FINE_LOCATION, android.Manifest.permission.ACCESS_COARSE_LOCATION),
+            REQ_WEB_GEOLOCATION
+        )
+    }
+
+    private fun setupWebDownload() {
+        if (!enableWebDownload) return
+        webView.setDownloadListener { url, _, _, _, _ ->
+            try {
+                startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
+            } catch (e: ActivityNotFoundException) {
+                onExternalAppNotFound(url)
+            }
+        }
+    }
+
+    // endregion
 
     // region JS 对话框处理
     protected open fun onJsAlert(message: String?, result: JsResult?): Boolean {
@@ -565,6 +678,14 @@ open class QXWebViewActivity : AppCompatActivity() {
             ClosureRegistry.invoke("onRequestPermissionsResult", json.toString())
         } catch (e: Exception) {
             Log.d(TAG, "onRequestPermissionsResult error: $e")
+        }
+        // 新增:网页定位授权(只处理本容器专用 requestCode,不影响上面的转发)
+        if (requestCode == REQ_WEB_GEOLOCATION) {
+            val callback = pendingGeolocationCallback
+            val origin = pendingGeolocationOrigin
+            pendingGeolocationCallback = null
+            pendingGeolocationOrigin = null
+            callback?.invoke(origin, hasLocationPermission(), false)
         }
     }
 

@@ -51,6 +51,32 @@ class QXBasePlugin : IBridgePlugin {
         private const val KEY_CACHE_TOKEN = "cache_purge_token"
         // H5 通过 Bridge 使用的原生 KV 存储命名空间(与 PREFS_WEB_CACHE 隔离)
         private const val PREFS_BRIDGE_STORAGE = "qx_bridge_storage"
+
+        /**
+         * 能力级别:H5 用来判断可用的新能力。1 = getSDKInfo / getSafeAreaInsets / canOpenUrl / closeWebView(三端一致)。
+         * 旧版 SDK 没有 getSDKInfo,调用返回 action not found,H5 据此视为 apiLevel 0。
+         */
+        private const val API_LEVEL = 1
+
+        /** 各插件支持的 action(与各插件 execute 的分支保持同步) */
+        private val SUPPORTED_ACTIONS: Map<String, List<String>> = mapOf(
+            "QXBasePlugin" to listOf(
+                "scanQRCode", "goBack", "closeWebView", "getDeviceInfo", "location", "downloadAndOpenFile",
+                "openMap", "setNavigationBarStyle", "openWebView", "closeWithResult", "openUrl", "chooseImage",
+                "setWebCacheToken", "setStorage", "getStorage", "removeStorage", "clearStorage", "notifyFirstRender",
+                "getSDKInfo", "getSafeAreaInsets", "canOpenUrl",
+            ),
+            "QXLifecyclePlugin" to listOf("subscribePageLifecycle", "unsubscribePageLifecycle", "getPageLifecycleState"),
+            // openPage 之外的方法透传给宿主 QXWebViewHostDelegate,是否支持由宿主决定
+            "QXHostBridgePlugin" to listOf("openPage"),
+            "QXBlePlugin" to listOf(
+                "openBluetoothAdapter", "startBluetoothDevicesDiscovery", "stopBluetoothDevicesDiscovery",
+                "createBLEConnection", "getBLEDeviceServices", "getBLEDeviceCharacteristics", "closeBLEConnection",
+                "writeBLECharacteristicValue", "requestBLEMtu", "notifyBLECharacteristicValueChange",
+                "requestBluetoothPermission", "checkBluetoothPermission", "closeBluetoothAdapter",
+                "getBluetoothAdapterState", "getBluetoothDevices",
+            ),
+        )
     }
 
     /**
@@ -174,11 +200,105 @@ class QXBasePlugin : IBridgePlugin {
                 handleNotifyFirstRender(webView, callback)
                 return true
             }
+            // ---- 以下为新增 action,只新增分支,不改动上面任何已有 action ----
+            "getSDKInfo" -> {
+                handleGetSDKInfo(callback)
+                return true
+            }
+            "getSafeAreaInsets" -> {
+                handleGetSafeAreaInsets(webView, callback)
+                return true
+            }
+            "canOpenUrl" -> {
+                handleCanOpenUrl(webView, params, callback)
+                return true
+            }
             else -> {
                 return false
             }
         }
     }
+
+    // region 新增能力(H5 能力探测 / 安全区 / 安装检测)
+
+    /** SDK 信息:{ platform, sdkVersion, apiLevel, actions } */
+    private fun handleGetSDKInfo(callback: IBridgeCallback?) {
+        val actions = JSONObject().apply {
+            SUPPORTED_ACTIONS.forEach { (plugin, list) -> put(plugin, JSONArray(list)) }
+        }
+        callback?.onSuccess(JSONObject().apply {
+            put("platform", "android")
+            put("sdkVersion", com.energy.qx_hybrid.BuildConfig.QX_HYBRID_VERSION)
+            put("apiLevel", API_LEVEL)
+            put("actions", actions)
+        })
+    }
+
+    /**
+     * 安全区(dp,= CSS px):{ top, bottom, left, right, statusBarHeight }
+     * 返回系统栏(状态栏 / 导航栏 / 刘海)与 WebView 实际重叠的部分:沉浸式下 top / bottom 为真实遮挡,
+     * 非沉浸式(系统已避让)时为 0,H5 不会重复避让。不影响 getDeviceInfo 原有字段。
+     */
+    private fun handleGetSafeAreaInsets(webView: IBridgeWebView?, callback: IBridgeCallback?) {
+        val view = webView?.view
+        if (view == null) {
+            callback?.onError(QXBridgeError.notFound("获取 WebView 失败"))
+            return
+        }
+        view.post {
+            val density = view.resources.displayMetrics.density
+            val root = view.rootView
+            val insets = androidx.core.view.ViewCompat.getRootWindowInsets(view)
+            val type = androidx.core.view.WindowInsetsCompat.Type.systemBars() or
+                androidx.core.view.WindowInsetsCompat.Type.displayCutout()
+            val bars = insets?.getInsets(type)
+            val statusBarPx = insets?.getInsets(androidx.core.view.WindowInsetsCompat.Type.statusBars())?.top ?: 0
+            val location = IntArray(2)
+            view.getLocationInWindow(location)
+            val top = if (bars == null) 0 else maxOf(0, bars.top - location[1])
+            val bottom = if (bars == null) 0 else maxOf(0, bars.bottom - (root.height - (location[1] + view.height)))
+            val left = if (bars == null) 0 else maxOf(0, bars.left - location[0])
+            val right = if (bars == null) 0 else maxOf(0, bars.right - (root.width - (location[0] + view.width)))
+            callback?.onSuccess(JSONObject().apply {
+                put("top", top / density)
+                put("bottom", bottom / density)
+                put("left", left / density)
+                put("right", right / density)
+                put("statusBarHeight", statusBarPx / density)
+            })
+        }
+    }
+
+    /**
+     * 能否打开某个 URL / scheme:{ canOpen }
+     * 注意:Android 11+ 包可见性限制,第三方 scheme 需在 manifest <queries> 声明(SDK 已声明 weixin / http 等),
+     * 未声明的返回 false。
+     */
+    private fun handleCanOpenUrl(webView: IBridgeWebView?, params: String?, callback: IBridgeCallback?) {
+        val url = try {
+            JSONObject(params ?: "{}").optString("url").trim()
+        } catch (e: Exception) {
+            ""
+        }
+        if (url.isEmpty()) {
+            callback?.onError(QXBridgeError.invalidParams("url 不能为空"))
+            return
+        }
+        val context = webView?.view?.context ?: this.context
+        if (context == null) {
+            callback?.onError(QXBridgeError.notFound("获取上下文失败"))
+            return
+        }
+        val canOpen = try {
+            val intent = Intent(Intent.ACTION_VIEW, Uri.parse(url))
+            context.packageManager.queryIntentActivities(intent, 0).isNotEmpty()
+        } catch (e: Exception) {
+            false
+        }
+        callback?.onSuccess(JSONObject().apply { put("canOpen", canOpen) })
+    }
+
+    // endregion
 
     private fun handleNotifyFirstRender(
         webView: IBridgeWebView?,

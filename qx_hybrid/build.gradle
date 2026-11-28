@@ -28,6 +28,12 @@ android {
         testInstrumentationRunner "androidx.test.runner.AndroidJUnitRunner"
         // AAR 对外混淆规则
         consumerProguardFiles "consumer-rules.pro"
+        // 供 QXBasePlugin.getSDKInfo 返回,与发布到 Maven 的版本一致
+        buildConfigField "String", "QX_HYBRID_VERSION", "\"${qxHybridVersion}\""
+    }
+
+    buildFeatures {
+        buildConfig true
     }
 
     buildTypes {
