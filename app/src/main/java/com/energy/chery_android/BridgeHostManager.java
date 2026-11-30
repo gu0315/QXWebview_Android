@@ -51,7 +51,7 @@ public final class BridgeHostManager {
         }
 
         // 实现带 progress 的子接口:自定义方法统一走 webViewRequestCustomMethodWithProgress
-        hostDelegate = new QXWebViewHostDelegate() { // 临时:验证只实现旧接口
+        hostDelegate = new QXWebViewHostProgressDelegate() {
             @Override
             public void webViewRequestOpenPage(@NotNull String url, @Nullable Map<?, ?> params,
                                                @NotNull Function1<@Nullable Object, @NotNull Unit> completion) {
@@ -120,6 +120,7 @@ public final class BridgeHostManager {
                 }
             }
 
+            @Override
             public void webViewRequestCustomMethodWithProgress(@NotNull String methodName,
                                                                @Nullable Map<String, ?> params,
                                                                @NotNull Function1<Object, Unit> progress,
