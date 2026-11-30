@@ -215,6 +215,33 @@ export class MyHostBridgeDelegate implements QXHostBridgeDelegate {
 }
 ```
 
+## 1.2 宿主接入注意(Android 启动页)
+
+**现象**:H5 页面里按 Home 退到后台,再点桌面图标回来,显示的是宿主首页,看起来像「回到前台重新加载到了首页」。H5 其实没被销毁,只是被新建的首页盖住,按返回还能回到 H5。
+
+**原因**:App 第一次由非桌面入口启动(安装完成后点「打开」、adb、推送通知、外部链接等,Intent 不带 LAUNCHER 分类),之后点桌面图标时,系统会在原任务栈上再新建一个启动页 Activity。这是 Android 系统行为,与 SDK 无关,SDK 也无法替宿主处理。
+
+**处理**:宿主在自己的启动页(带 MAIN / LAUNCHER 的 Activity)`onCreate` 里加:
+
+```java
+@Override
+protected void onCreate(Bundle savedInstanceState) {
+    super.onCreate(savedInstanceState);
+    // 任务栈里已有页面(如 H5)时,点桌面图标不重复创建首页,直接回到原页面
+    Intent launch = getIntent();
+    if (!isTaskRoot() && launch != null
+            && Intent.ACTION_MAIN.equals(launch.getAction())
+            && launch.hasCategory(Intent.CATEGORY_LAUNCHER)) {
+        finish();
+        return;
+    }
+    setContentView(R.layout.activity_main);
+    // ...
+}
+```
+
+Demo(`app/.../MainActivity.java`)已加,vivo 真机验证:adb 启动 / Android Studio 启动 / 桌面图标启动三种方式进入 H5 后 Home 再点图标,均回到 H5;停在首页时 Home 再点图标、冷启动点图标,均正常进首页。
+
 ## 2. 新增配置(默认值 = 原有行为)
 
 ### 2.1 可信域名(限制哪些页面能调用桥接)
