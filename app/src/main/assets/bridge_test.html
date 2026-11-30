@@ -146,6 +146,7 @@
         <button onclick="getDeviceInfo()">设备信息</button>
         <button class="alt" onclick="openPayment()">打开支付</button>
         <button class="alt" onclick="openFRConfirmPay()">FR确认支付</button>
+        <button class="alt" onclick="runProgressTests()">宿主进度回调</button>
         <button class="danger" onclick="clearLog()">清空日志</button>
       </div>
       <div class="status">
@@ -238,9 +239,108 @@
       }));
     }
 
+    // ---------- 宿主进度回调测试(QXHostBridgePlugin 带 progress 的代理方法) ----------
+    // Demo 宿主的 demoProgress:立即回 processing,子线程每隔 intervalMs 回 charging,最后回 done;
+    // done 之后宿主故意再回一次 progress(late)和一次 completion(duplicate),SDK 应全部忽略。
+    function wait(ms) {
+      return new Promise((resolve) => setTimeout(resolve, ms));
+    }
+
+    function callWithProgress(action, params, settleWaitMs) {
+      return new Promise((resolve) => {
+        const progress = [];
+        const successes = [];
+        const errors = [];
+        JDBridge.callNative('QXHostBridgePlugin', {
+          action,
+          params: params || {},
+          progress: (data) => {
+            progress.push(data && data.status !== undefined ? data.status : data);
+            writeLog(`${action} progress`, data);
+          },
+          success: (data) => {
+            successes.push(data);
+            writeLog(`${action} success`, data);
+            // 结束后再等一会儿,确认迟到的 progress / 重复 completion 没有送达
+            setTimeout(() => resolve({ progress, successes, errors }), settleWaitMs);
+          },
+          error: (err) => {
+            errors.push(err);
+            writeLog(`${action} error`, err);
+            resolve({ progress, successes, errors });
+          }
+        });
+      });
+    }
+
+    async function runProgressTests() {
+      if (!bridgeReady()) {
+        writeLog('进度回调测试', 'JDBridge 不可用');
+        return;
+      }
+      const startedAt = Date.now();
+      const a = await callWithProgress('demoProgress', { intervalMs: 800, steps: 3 }, 2500);
+      const caseA = {
+        progress: a.progress,
+        successCount: a.successes.length,
+        final: a.successes[0] && a.successes[0].status,
+        pass: JSON.stringify(a.progress) === JSON.stringify(['processing', 'charging-1', 'charging-2', 'charging-3'])
+          && a.successes.length === 1 && a.successes[0].status === 'done' && a.errors.length === 0
+      };
+      // 回退路径:宿主新方法对其它方法转调旧实现,只回 completion,不应有 progress
+      const b = await callWithProgress('getToken', {}, 1000);
+      const caseB = {
+        progress: b.progress,
+        successCount: b.successes.length,
+        pass: b.progress.length === 0 && b.successes.length === 1 && b.errors.length === 0
+      };
+      const summary = {
+        caseA_progress: caseA,
+        caseB_fallback: caseB,
+        pass: caseA.pass && caseB.pass,
+        costMs: Date.now() - startedAt
+      };
+      writeLog(summary.pass ? '进度回调测试 通过' : '进度回调测试 未通过', summary);
+      // 结果回报给宿主打日志,便于真机自动验证
+      JDBridge.callNative('QXHostBridgePlugin', {
+        action: 'demoReport',
+        params: summary,
+        success: () => {},
+        error: () => {}
+      });
+    }
+
     window.addEventListener('JDBridgeReady', updateBridgeState);
     updateBridgeState();
     writeLog('页面已加载', { userAgent: navigator.userAgent });
+
+    // 带 #autotest-close 打开:发起慢速 demoProgress,1 秒后关闭页面,宿主之后继续回调,验证 App 不崩
+    if (location.hash.indexOf('autotest-close') >= 0) {
+      (async () => {
+        for (let i = 0; i < 50 && !bridgeReady(); i++) {
+          await wait(100);
+        }
+        await wait(500);
+        JDBridge.callNative('QXHostBridgePlugin', {
+          action: 'demoProgress',
+          params: { intervalMs: 1500, steps: 3 },
+          progress: (d) => writeLog('demoProgress progress', d),
+          success: () => {},
+          error: () => {}
+        });
+        await wait(1000);
+        JDBridge.callNative('QXBasePlugin', { action: 'goBack', success: () => {}, error: () => {} });
+      })();
+    } else if (location.hash.indexOf('autotest') >= 0) {
+      // 带 #autotest 打开时自动跑进度回调测试
+      (async () => {
+        for (let i = 0; i < 50 && !bridgeReady(); i++) {
+          await wait(100);
+        }
+        await wait(500);
+        runProgressTests();
+      })();
+    }
   </script>
 </body>
 </html>

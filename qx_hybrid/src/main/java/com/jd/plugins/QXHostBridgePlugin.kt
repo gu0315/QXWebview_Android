@@ -3,11 +3,13 @@ package com.jd.plugins
 import android.util.Log
 import com.jd.jdbridge.base.IBridgeCallback
 import com.jd.jdbridge.base.IBridgePlugin
+import com.jd.jdbridge.base.IBridgeProgressCallback
 import com.jd.jdbridge.base.IBridgeWebView
 import com.jd.jdbridge.base.runOnMain
 import org.json.JSONArray
 import org.json.JSONObject
 import org.json.JSONTokener
+import java.util.concurrent.atomic.AtomicBoolean
 
 class QXHostBridgePlugin : IBridgePlugin {
 
@@ -93,7 +95,27 @@ class QXHostBridgePlugin : IBridgePlugin {
         callback: IBridgeCallback?
     ) {
         val delegate = resolveHostDelegate()
-        if (delegate != null) {
+        if (delegate is QXWebViewHostProgressDelegate) {
+            // 新增:宿主实现了带中间状态的代理时走新方法;未实现时走下方原有分支,行为不变
+            Log.d(TAG, "调用宿主 APP 自定义方法(带 progress): $methodName")
+            val finished = AtomicBoolean(false)
+            dispatchToHost(webView) {
+                delegate.webViewRequestCustomMethodWithProgress(
+                    methodName,
+                    params,
+                    { data ->
+                        if (!finished.get()) {
+                            callbackProgress(callback, data ?: mapOf("success" to true))
+                        }
+                    },
+                    { result ->
+                        if (finished.compareAndSet(false, true)) {
+                            callbackSuccess(callback, result ?: mapOf("success" to true))
+                        }
+                    }
+                )
+            }
+        } else if (delegate != null) {
             Log.d(TAG, "调用宿主 APP 自定义方法: $methodName")
             dispatchToHost(webView) {
                 delegate.webViewRequestCustomMethod(methodName, params) { result ->
@@ -118,6 +140,26 @@ class QXHostBridgePlugin : IBridgePlugin {
         } catch (e: Exception) {
             Log.e(TAG, "回调成功时发生错误", e)
             callbackError(callback, QXBridgeErrorCode.FAILURE, "数据格式化失败: ${e.message}")
+        }
+    }
+
+    /** 中间状态:complete=false,H5 的 progress 回调收到,callbackId 保留。 */
+    private fun callbackProgress(callback: IBridgeCallback?, data: Any) {
+        val progressCallback = callback as? IBridgeProgressCallback
+        if (progressCallback == null) {
+            Log.w(TAG, "当前调用通道不支持 progress,忽略中间状态")
+            return
+        }
+        try {
+            val jsonData = when (data) {
+                is Map<*, *> -> data.toJSONObject()
+                is JSONObject -> data
+                else -> JSONObject().apply { put("data", data) }
+            }
+            Log.d(TAG, "回调中间状态: $jsonData")
+            progressCallback.onProgress(jsonData)
+        } catch (e: Exception) {
+            Log.e(TAG, "回调中间状态时发生错误", e)
         }
     }
 

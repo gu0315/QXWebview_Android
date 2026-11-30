@@ -69,12 +69,31 @@ public class FirstFragment extends Fragment {
             enterH5();
         });
 
+        // 宿主进度回调测试页;启动参数带 qx_autotest=true 时自动打开并跑测试(真机自动验证用)
+        binding.buttonProgressTest.setOnClickListener(v -> openBridgeTest(null));
+        Intent launchIntent = requireActivity().getIntent();
+        if (launchIntent.getBooleanExtra("qx_autotest", false)) {
+            launchIntent.removeExtra("qx_autotest");
+            openBridgeTest("autotest");
+        } else if (launchIntent.getBooleanExtra("qx_autotest_close", false)) {
+            launchIntent.removeExtra("qx_autotest_close");
+            openBridgeTest("autotest-close");
+        }
+
 //        binding.buttonTest.setOnClickListener(v -> {
 //            BridgeHostManager.init();
 //            Intent intent = new Intent(requireContext(), QXWebViewActivity.class);
 //            intent.putExtra(QXWebViewActivity.EXTRA_URL, BRIDGE_TEST_URL);
 //            startActivity(intent);
 //        });
+    }
+
+    /** @param hash 自动测试用例(autotest / autotest-close),null 表示只打开页面 */
+    private void openBridgeTest(String hash) {
+        BridgeHostManager.init(requireContext());
+        Intent intent = new Intent(requireContext(), QXWebViewActivity.class);
+        intent.putExtra(QXWebViewActivity.EXTRA_URL, hash == null ? BRIDGE_TEST_URL : BRIDGE_TEST_URL + "#" + hash);
+        startActivity(intent);
     }
 
     private void addVehicleRow() {

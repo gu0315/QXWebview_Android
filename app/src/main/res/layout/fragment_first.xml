@@ -96,6 +96,13 @@
             android:layout_marginTop="12dp"
             android:text="进入家充 H5(fr-home-charge-web)" />
 
+        <Button
+            android:id="@+id/button_progress_test"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="12dp"
+            android:text="测试宿主进度回调(bridge_test)" />
+
 <!--        <Button-->
 <!--            android:id="@+id/button_test"-->
 <!--            android:layout_width="match_parent"-->

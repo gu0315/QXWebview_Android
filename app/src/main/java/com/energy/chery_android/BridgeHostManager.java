@@ -6,6 +6,7 @@ import android.util.Log;
 
 import com.jd.plugins.QXBridgePluginRegister;
 import com.jd.plugins.QXWebViewHostDelegate;
+import com.jd.plugins.QXWebViewHostProgressDelegate;
 
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
@@ -49,7 +50,8 @@ public final class BridgeHostManager {
             return;
         }
 
-        hostDelegate = new QXWebViewHostDelegate() {
+        // 实现带 progress 的子接口:自定义方法统一走 webViewRequestCustomMethodWithProgress
+        hostDelegate = new QXWebViewHostDelegate() { // 临时:验证只实现旧接口
             @Override
             public void webViewRequestOpenPage(@NotNull String url, @Nullable Map<?, ?> params,
                                                @NotNull Function1<@Nullable Object, @NotNull Unit> completion) {
@@ -117,11 +119,73 @@ public final class BridgeHostManager {
                     }
                 }
             }
+
+            public void webViewRequestCustomMethodWithProgress(@NotNull String methodName,
+                                                               @Nullable Map<String, ?> params,
+                                                               @NotNull Function1<Object, Unit> progress,
+                                                               @NotNull Function1<Object, Unit> completion) {
+                Log.d(TAG, "webViewRequestCustomMethodWithProgress: " + methodName);
+                switch (methodName) {
+                    case "demoProgress":
+                        runDemoProgress(params, progress, completion);
+                        break;
+                    case "demoReport":
+                        // bridge_test.html 回报的测试结果
+                        Log.i(TAG, "[ProgressTest] " + params);
+                        completion.invoke(null);
+                        break;
+                    default:
+                        // 其余方法沿用原有实现,只回 completion
+                        webViewRequestCustomMethod(methodName, params, completion);
+                }
+            }
         };
 
         QXBridgePluginRegister.INSTANCE.setHostDelegate(hostDelegate);
         delegateRegistered = true;
         Log.d(TAG, "HostDelegate registered");
+    }
+
+    /**
+     * 模拟「宿主调其它 SDK、多次回传状态」:立即回 processing,子线程每隔 intervalMs 回 charging-N,最后回 done。
+     * done 之后故意再回一次 progress 和 completion,验证 SDK 会忽略。
+     */
+    private static void runDemoProgress(@Nullable Map<String, ?> params,
+                                        Function1<Object, Unit> progress,
+                                        Function1<Object, Unit> completion) {
+        long interval = 800;
+        int steps = 3;
+        if (params != null) {
+            Object i = params.get("intervalMs");
+            Object s = params.get("steps");
+            if (i instanceof Number) interval = ((Number) i).longValue();
+            if (s instanceof Number) steps = ((Number) s).intValue();
+        }
+        progress.invoke(statusPayload("processing"));
+        final long intervalMs = interval;
+        final int stepCount = steps;
+        new Thread(() -> {
+            try {
+                for (int n = 1; n <= stepCount; n++) {
+                    Thread.sleep(intervalMs);
+                    Log.d(TAG, "demoProgress charging-" + n + " on " + Thread.currentThread().getName());
+                    progress.invoke(statusPayload("charging-" + n));
+                }
+                Thread.sleep(intervalMs);
+                completion.invoke(statusPayload("done"));
+                Thread.sleep(300);
+                progress.invoke(statusPayload("late"));
+                completion.invoke(statusPayload("duplicate"));
+            } catch (InterruptedException ignored) {
+            }
+        }, "demo-other-sdk").start();
+    }
+
+    private static Map<String, Object> statusPayload(String status) {
+        Map<String, Object> result = new HashMap<>();
+        result.put("status", status);
+        result.put("time", System.currentTimeMillis());
+        return result;
     }
 
     /**
