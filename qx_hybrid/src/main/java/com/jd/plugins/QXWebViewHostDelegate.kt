@@ -17,7 +17,7 @@ package com.jd.plugins
 interface QXWebViewHostDelegate {
     
     /**
-     * SDK 请求打开宿主 APP 的页面
+     * SDK 请求打开宿主 APP 的页面。可选实现，默认通过自定义方法 openPage 转发。
      * 
      * @param url 页面路由/URL
      * @param params 页面参数（可选）
@@ -27,7 +27,13 @@ interface QXWebViewHostDelegate {
         url: String,
         params: Map<*, *>?,
         completion: (Any?) -> Unit
-    )
+    ) {
+        webViewRequestCustomMethod(
+            "openPage",
+            mapOf("url" to url, "params" to params),
+            completion
+        )
+    }
     
     /**
      * SDK 请求调用宿主 APP 的自定义方法

@@ -53,6 +53,8 @@ android {
 
     kotlinOptions {
         jvmTarget = '17'
+        // Emit interface defaults for Java callers and keep Kotlin's DefaultImpls compatibility.
+        freeCompilerArgs += ['-Xjvm-default=all-compatibility']
     }
 
     java {
