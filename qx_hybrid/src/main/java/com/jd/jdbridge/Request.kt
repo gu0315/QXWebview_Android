@@ -37,6 +37,7 @@ data class Request(
 ) {
     var action: String? = null // only needed when js calls native
     var callback: IBridgeCallback? = null
+    var hasProgress: Boolean = false // only needed when js calls native, true if js passes a progress callback
 
     override fun toString(): String {
         val jsonObj = JSONObject()
@@ -60,5 +61,6 @@ internal fun JSONObject.toRequest(): Request {
         opt("params"),
         optString("callbackId", "").ifEmpty { null })
     request.action = optString("action", "").ifEmpty { null }
+    request.hasProgress = optBoolean("hasProgress", false)
     return request
 }

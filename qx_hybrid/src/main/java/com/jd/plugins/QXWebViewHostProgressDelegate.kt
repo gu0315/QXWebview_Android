@@ -5,10 +5,10 @@ package com.jd.plugins
  *
  * 兼容说明:
  * - 新增接口,[QXWebViewHostDelegate] 不变;只实现旧接口的宿主行为完全不变。
- * - 宿主实现本接口后,H5 调用的自定义方法(除 openPage)统一走
- *   [webViewRequestCustomMethodWithProgress];不需要中间状态的方法直接调 completion 即可。
- * - H5 需用回调式 JDBridge.callNative({ ..., progress, success, fail }) 才能收到中间状态;
- *   未传 progress 的旧 H5 只会收到最终结果。
+ * - 宿主实现本接口后,H5 调用时传了 progress 的自定义方法(除 openPage)走
+ *   [webViewRequestCustomMethodWithProgress];没传 progress 的(含旧 H5)仍走 [webViewRequestCustomMethod]。
+ * - H5 需用回调式 JDBridge.callNative({ ..., progress, success, error }),
+ *   且 JDBridge.js 为会上报 hasProgress 的新版,才能收到中间状态。
  */
 interface QXWebViewHostProgressDelegate : QXWebViewHostDelegate {
 

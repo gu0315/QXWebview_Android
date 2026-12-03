@@ -50,7 +50,7 @@ public final class BridgeHostManager {
             return;
         }
 
-        // 实现带 progress 的子接口:自定义方法统一走 webViewRequestCustomMethodWithProgress
+        // 实现带 progress 的子接口:H5 传了 progress 时走 webViewRequestCustomMethodWithProgress
         hostDelegate = new QXWebViewHostProgressDelegate() {
             @Override
             public void webViewRequestOpenPage(@NotNull String url, @Nullable Map<?, ?> params,
@@ -100,6 +100,11 @@ public final class BridgeHostManager {
                                                    @NotNull Function1<Object, Unit> completion) {
                 Log.d(TAG, "webViewRequestCustomMethod: " + methodName);
                 switch (methodName) {
+                    case "demoReport":
+                        // bridge_test.html 回报的测试结果
+                        Log.i(TAG, "[ProgressTest] " + params);
+                        completion.invoke(null);
+                        break;
                     case "getToken": {
                         Map<String, Object> result = new HashMap<>();
                         result.put("token", "xxx");
@@ -129,11 +134,6 @@ public final class BridgeHostManager {
                 switch (methodName) {
                     case "demoProgress":
                         runDemoProgress(params, progress, completion);
-                        break;
-                    case "demoReport":
-                        // bridge_test.html 回报的测试结果
-                        Log.i(TAG, "[ProgressTest] " + params);
-                        completion.invoke(null);
                         break;
                     default:
                         // 其余方法沿用原有实现,只回 completion

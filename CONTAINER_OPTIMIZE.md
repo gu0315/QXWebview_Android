@@ -27,15 +27,16 @@ const canClose = info?.actions?.QXBasePlugin?.includes('closeWebView');
 
 | 端 | 新增(可选) | 说明 |
 |---|---|---|
-| Android | 新接口 `QXWebViewHostProgressDelegate : QXWebViewHostDelegate`,方法 `webViewRequestCustomMethodWithProgress(methodName, params, progress, completion)` | 用子接口而不是给旧接口加默认方法:Kotlin 接口默认方法对 Java 实现类不一定生效,子接口对已接入宿主零影响。实现子接口后,自定义方法统一走新方法 |
-| iOS | `QXWebViewHostDelegate` 新增 `@objc optional webViewRequestCustomMethod(webViewController:methodName:params:progress:completion:)` | 实现后优先走它,未实现回退到原有两个方法 |
-| 鸿蒙 | `QXHostBridgeDelegate` 新增可选 `onCustomMethodWithProgress(method, params, progress, resolve, reject)`;导出类型 `HostMethodProgress` | 实现后优先走它,未实现仍走 `onCustomMethod` |
+| Android | 新接口 `QXWebViewHostProgressDelegate : QXWebViewHostDelegate`,方法 `webViewRequestCustomMethodWithProgress(methodName, params, progress, completion)` | 用子接口而不是给旧接口加默认方法:Kotlin 接口默认方法对 Java 实现类不一定生效,子接口对已接入宿主零影响。实现子接口后,H5 传了 progress 的自定义方法走新方法 |
+| iOS | `QXWebViewHostDelegate` 新增 `@objc optional webViewRequestCustomMethod(webViewController:methodName:params:progress:completion:)` | H5 传了 progress 时优先走它,没传或未实现走原有两个方法 |
+| 鸿蒙 | `QXHostBridgeDelegate` 新增可选 `onCustomMethodWithProgress(method, params, progress, resolve, reject)`;导出类型 `HostMethodProgress` | H5 传了 progress 时优先走它,没传或未实现仍走 `onCustomMethod` |
 
 约定(三端一致):
 - `progress(data)` 可调多次,下发 `complete:false`,H5 的 `progress` 回调收到,callbackId 保留。
 - `completion` / `resolve` / `reject` 只认第一次;结束后再调 `progress` 会被忽略。
 - 可在任意线程调用;不需要中间状态的方法直接调 completion 即可。
 - 只作用于自定义方法,`openPage` 不变。
+- 走哪个方法由 H5 决定:`JDBridge.js` 在 H5 传了 `progress` 时,报文里带 `hasProgress: true`。H5 要用 `progress` 需换成新版 `JDBridge.js`;没换的 H5 始终走原有方法,不受影响。
 - iOS / Android 的 completion 没有失败通道,失败请放在数据里(如 `{ status: 'failed', message }`);鸿蒙另有 `reject`。
 
 H5 调用(需回调式,Promise 只能 resolve 一次):
@@ -52,7 +53,7 @@ JDBridge.callNative('QXHostBridgePlugin', {
 
 Demo 验证:三端 Demo 宿主实现了 `demoProgress`(立即回 processing,间隔回 charging-1~3,最后 done;done 后故意再回一次 progress 和 completion)。测试页 `bridge_test.html`(Android assets / iOS bundle / 鸿蒙 rawfile)带 `#autotest` 时自动校验状态序列、只回一次、其它方法回退旧实现;带 `#autotest-close` 时 1 秒后关闭页面,宿主继续回调,验证不崩。入口:各 Demo 首页「测试宿主进度回调」按钮;自动启动参数 Android `--ez qx_autotest true` / `qx_autotest_close`,iOS `-- -qxAutoTest` / `-qxAutoTestClose`。
 
-注意:状态绑在这一次调用上,页面刷新或关闭后后续状态会丢掉。流程较长且需要中途恢复的,建议宿主再提供一个查询当前状态的方法,H5 进页面先查一次。旧 H5 不传 `progress` 时只收到最终结果。
+注意:状态绑在这一次调用上,页面刷新或关闭后后续状态会丢掉。流程较长且需要中途恢复的,建议宿主再提供一个查询当前状态的方法,H5 进页面先查一次。旧 H5 不传 `progress`,始终走宿主原有方法。
 
 宿主接入示例(`OtherSdk` 代表宿主要调用的其它 SDK,`startTask` 为示例方法名):
 
@@ -62,7 +63,7 @@ Demo 验证:三端 Demo 宿主实现了 `demoProgress`(立即回 processing,间�
 /**
  * 【可选】带中间状态的自定义方法(如 进行中 → 已完成 的状态流转)
  *
- * - 实现 QXWebViewHostProgressDelegate 后,H5 调用的所有自定义方法(openPage 除外)都会先进这里;
+ * - 实现 QXWebViewHostProgressDelegate 后,H5 传了 progress 的自定义方法(openPage 除外)会进这里,没传的仍走 webViewRequestCustomMethod;
  *   不需要中间状态的方法,在 default 里转调原有的 webViewRequestCustomMethod 即可。
  * - 只实现 QXWebViewHostDelegate 时,SDK 仍调用原有的 webViewRequestCustomMethod,行为不变。
  * - 需要 qx_hybrid 新版本(含多次回调能力)。
@@ -99,7 +100,7 @@ public void webViewRequestCustomMethodWithProgress(@NotNull String methodName,
             break;
         }
         default:
-            // 其余方法(getToken / getUserInfo …)转调原有实现,不能漏,否则这些方法会失效
+            // 其余方法(getToken / getUserInfo …)转调原有实现,不能漏:H5 带 progress 调用时会进这里,漏了 H5 会一直等待
             webViewRequestCustomMethod(methodName, params, completion);
     }
 }
@@ -119,7 +120,7 @@ private Map<String, Object> status(String status, String message) {
 /**
  * 【可选】带中间状态的自定义方法(如 进行中 → 已完成 的状态流转)
  *
- * - 实现后,H5 调用的所有自定义方法(openPage 除外)都会先进这里;
+ * - 实现后,H5 传了 progress 的自定义方法(openPage 除外)会进这里,没传的仍走 webViewRequestCustomMethod;
  *   不需要中间状态的方法,在 default 里转调原有的 webViewRequestCustomMethod 即可。
  * - 不实现时,SDK 仍调用原有的 webViewRequestCustomMethod,行为不变。
  * - 需要 qx_hybrid 新版本(含多次回调能力),旧版本不会调用此方法。
@@ -154,7 +155,7 @@ func webViewRequestCustomMethod(webViewController: QXWebViewController,
             completion(["status": ok ? "done" : "failed", "message": message])
         }
     default:
-        // 其余方法(getToken / getUserInfo …)转调原有实现,不能漏,否则这些方法会失效
+        // 其余方法(getToken / getUserInfo …)转调原有实现,不能漏:H5 带 progress 调用时会进这里,漏了 H5 会一直等待
         webViewRequestCustomMethod(methodName: methodName, params: params, completion: completion)
     }
 }
@@ -182,7 +183,7 @@ export class MyHostBridgeDelegate implements QXHostBridgeDelegate {
   /**
    * 【可选】带中间状态的自定义方法(如 进行中 → 已完成 的状态流转)
    *
-   * - 实现后,H5 调用的所有自定义方法(openPage 除外)都会先进这里;
+   * - 实现后,H5 传了 progress 的自定义方法(openPage 除外)会进这里,没传的仍走 onCustomMethod;
    *   不需要中间状态的方法,在末尾转调原有的 onCustomMethod 即可。
    * - 不实现时,SDK 仍调用原有的 onCustomMethod,行为不变。
    * - 需要 qx_hybrid 新版本(含多次回调能力),旧版本不会调用此方法。
@@ -209,7 +210,7 @@ export class MyHostBridgeDelegate implements QXHostBridgeDelegate {
         (ok: boolean, message: string): void => resolve(taskStatus(ok ? 'done' : 'failed', message)));
       return;
     }
-    // 其余方法(getToken / getUserInfo …)转调原有实现,不能漏,否则这些方法会失效
+    // 其余方法(getToken / getUserInfo …)转调原有实现,不能漏:H5 带 progress 调用时会进这里,漏了 H5 会一直等待
     this.onCustomMethod(method, params, resolve, reject);
   }
 }

@@ -3,6 +3,7 @@ package com.jd.plugins
 import android.util.Log
 import com.jd.jdbridge.base.IBridgeCallback
 import com.jd.jdbridge.base.IBridgePlugin
+import com.jd.jdbridge.base.IBridgeProgressAwareCallback
 import com.jd.jdbridge.base.IBridgeProgressCallback
 import com.jd.jdbridge.base.IBridgeWebView
 import com.jd.jdbridge.base.runOnMain
@@ -95,8 +96,9 @@ class QXHostBridgePlugin : IBridgePlugin {
         callback: IBridgeCallback?
     ) {
         val delegate = resolveHostDelegate()
-        if (delegate is QXWebViewHostProgressDelegate) {
-            // 新增:宿主实现了带中间状态的代理时走新方法;未实现时走下方原有分支,行为不变
+        val acceptsProgress = (callback as? IBridgeProgressAwareCallback)?.acceptsProgress == true
+        if (acceptsProgress && delegate is QXWebViewHostProgressDelegate) {
+            // H5 传了 progress 且宿主实现了带中间状态的代理时走新方法;否则(含旧 H5)走下方原有分支,行为不变
             Log.d(TAG, "调用宿主 APP 自定义方法(带 progress): $methodName")
             val finished = AtomicBoolean(false)
             dispatchToHost(webView) {

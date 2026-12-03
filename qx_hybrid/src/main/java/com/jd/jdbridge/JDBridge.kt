@@ -445,7 +445,9 @@ class JDBridge(val webView: IBridgeWebView) : IProxy {
                     webView,
                     action,
                     params?.toString(),
-                    object : IBridgeProgressCallback {
+                    object : IBridgeProgressAwareCallback {
+                        override val acceptsProgress: Boolean = request.hasProgress
+
                         override fun onSuccess(result: Any?) {
                             logD("_callNative -> onSuccess, result: $result")
                             respondToWeb(callbackId, STATUS_SUCCESS, result, null, true)
