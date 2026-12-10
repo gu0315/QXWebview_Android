@@ -35,6 +35,8 @@
             <action android:name="android.intent.action.VIEW" />
             <data android:scheme="weixin" />
         </intent>
+        <!-- canOpenUrl：判断能否唤起支付宝（alipays://，如蚂蚁信用授权） -->
+        <package android:name="com.eg.android.AlipayGphone" />
 
         <!-- openUrl：浏览器 / 拨号 / 邮件 等 ACTION_VIEW 场景的包可见性 -->
         <intent>

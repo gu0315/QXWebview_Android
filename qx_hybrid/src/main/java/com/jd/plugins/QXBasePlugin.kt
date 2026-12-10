@@ -271,7 +271,7 @@ class QXBasePlugin : IBridgePlugin {
 
     /**
      * 能否打开某个 URL / scheme:{ canOpen }
-     * 注意:Android 11+ 包可见性限制,第三方 scheme 需在 manifest <queries> 声明(SDK 已声明 weixin / http 等),
+     * 注意:Android 11+ 包可见性限制,第三方 scheme 需在 manifest <queries> 声明(SDK 已声明 weixin / 支付宝 / http 等),
      * 未声明的返回 false。
      */
     private fun handleCanOpenUrl(webView: IBridgeWebView?, params: String?, callback: IBridgeCallback?) {

@@ -10,7 +10,7 @@
 |---|---|---|---|
 | `getSDKInfo` | — | `{ platform, sdkVersion, apiLevel, actions }` | `platform`:`ios` / `android` / `harmony`;`sdkVersion`:iOS 取 framework 版本(podspec),Android 取 `QX_HYBRID_VERSION`,鸿蒙取 `HAR_VERSION`;`apiLevel` 本次为 `1`;`actions`:各插件支持的 action 列表。**旧版 SDK 没有该 action,调用失败即视为 `apiLevel 0`** |
 | `getSafeAreaInsets` | — | `{ top, bottom, left, right, statusBarHeight }`(CSS px) | 系统 UI(状态栏 / 刘海 / 底部导航条)与 **WebView 实际重叠**的部分:沉浸式下为真实遮挡,非沉浸式(容器已避让)时为 0,H5 不会重复避让。不改 `getDeviceInfo` 原有字段 |
-| `canOpenUrl` | `{ url }` | `{ canOpen }` | 能否打开某 URL / scheme(如 `alipays://`)。需宿主声明可查询的 scheme:iOS `LSApplicationQueriesSchemes`、Android `<queries>`(SDK 已声明 weixin / http 等)、鸿蒙入口模块 `querySchemes`;未声明的返回 `false`。缺 `url` 返回参数错误 |
+| `canOpenUrl` | `{ url }` | `{ canOpen }` | 能否打开某 URL / scheme(如 `alipays://`)。需宿主声明可查询的 scheme:iOS `LSApplicationQueriesSchemes`(唤起支付宝需加 `alipays`、`alipay`)、Android `<queries>`(SDK 已声明 weixin / 支付宝 / http 等)、鸿蒙入口模块 `querySchemes`(唤起支付宝需加 `alipays`);未声明的返回 `false`。iOS 的 WebView 跳转与 `openUrl` 也会先用 `canOpenURL` 判断,未声明的 scheme 无法唤起。缺 `url` 返回参数错误 |
 | `closeWebView` | — | `{ success: true }`(iOS) | **仅 iOS 新增**(Android / 鸿蒙原本就有),三端对齐。只关闭当前容器,不回传结果;打开方若在等结果,走容器原有的返回兜底 |
 
 H5 能力探测示例:
