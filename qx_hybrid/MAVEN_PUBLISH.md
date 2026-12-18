@@ -84,8 +84,12 @@ dependencyResolutionManagement {
 在 app 模块的 `build.gradle`:
 
 ```gradle
-implementation 'com.energy.sdk:qx-hybrid:0.1.10'
+implementation 'com.energy.sdk:qx-hybrid:0.1.19'
 ```
+
+0.1.19 将 `com.jd.hybrid.QXWebViewActivity` 默认设为竖屏。宿主其他 Activity 的方向不变，H5 无需调用新协议。固定依赖 0.1.18 或更早版本的应用保持原有行为。使用动态版本的应用可能在重新构建时自动升级。
+
+如果宿主在自己的清单中为同一 Activity 声明了其他方向，升级时需处理清单合并冲突。需要保留该方向的宿主可以在这项 Activity 声明上使用 `tools:replace="android:screenOrientation"`，并在清单根节点声明 `xmlns:tools="http://schemas.android.com/tools"`。
 
 以下传递依赖会自动带入,不用手写:`androidx.appcompat`、`com.google.android.material`、
 `androidx.core:core-ktx`、`androidx.webkit:webkit`、`androidx.exifinterface`、
