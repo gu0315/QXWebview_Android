@@ -47,6 +47,14 @@
             </intent-filter>
         </activity>
 
+        <!-- 仅在本应用中限制 WebView 方向，保留 SDK 的默认配置。 -->
+        <activity
+            android:name="com.jd.hybrid.QXWebViewActivity"
+            android:screenOrientation="portrait">
+            <property android:name="android.window.PROPERTY_COMPAT_ALLOW_RESTRICTED_RESIZABILITY"
+                android:value="true" />
+        </activity>
+
         <activity
             android:name=".PaymentActivity"
             android:exported="false"
