@@ -24,6 +24,7 @@ import cn.com.heaton.blelibrary.ble.BleRequestImpl
 import cn.com.heaton.blelibrary.ble.Options
 import cn.com.heaton.blelibrary.ble.callback.BleConnectCallback
 import cn.com.heaton.blelibrary.ble.callback.BleNotifyCallback
+import cn.com.heaton.blelibrary.ble.callback.wrapper.BleWrapperCallback
 import cn.com.heaton.blelibrary.ble.callback.BleScanCallback
 import cn.com.heaton.blelibrary.ble.callback.BleWriteCallback
 import cn.com.heaton.blelibrary.ble.model.BleDevice
@@ -34,6 +35,8 @@ import com.jd.jdbridge.base.IBridgeCallback
 import com.jd.jdbridge.base.IBridgePlugin
 import com.jd.jdbridge.base.IBridgeWebView
 import com.jd.jdbridge.base.callJS
+import com.jd.plugins.BleNotificationWrites
+import com.jd.plugins.bleConnectPermission
 import com.jd.plugins.ClosureRegistry
 import com.jd.plugins.QXBLEventType
 import com.jd.plugins.QXBleErrorCode
@@ -43,7 +46,9 @@ import com.jd.plugins.utils.BleDataParser
 import org.json.JSONArray
 import org.json.JSONObject
 import java.lang.ref.WeakReference
+import java.util.Collections
 import java.util.UUID
+import java.util.WeakHashMap
 
 /**
  * 蓝牙桥接插件核心类
@@ -68,10 +73,36 @@ import java.util.UUID
  */
 class QXBlePlugin : IBridgePlugin {
 
+    private companion object {
+        const val NOTIFY_TIMEOUT = -1
+        const val NOTIFY_DENIED = -2
+        const val NOTIFY_LOCAL_FAILURE = -3
+        const val NOTIFY_REJECTED = -4
+        const val NOTIFY_DISCONNECTED = -5
+        const val PLUGIN_NAME = "QXBlePlugin"
+
+        /**
+         * 发送蓝牙事件到JS
+         */
+        private fun sendBleEvent(webView: IBridgeWebView?, eventType: QXBLEventType, params: JSONObject) {
+            val eventJson = params.apply {
+                put("eventName", eventType.value)
+            }
+            webView?.callJS(PLUGIN_NAME, eventJson, object : IBridgeCallback {
+                override fun onSuccess(result: Any?) {
+                    // Log.d(PLUGIN_NAME, "事件[${eventType.value}]发送成功")
+                }
+                override fun onError(errMsg: String?) {
+                    Log.e(PLUGIN_NAME, "事件[${eventType.value}]发送失败: $errMsg")
+                }
+            })
+        }
+    }
+
     // ==================== 常量定义 ====================
 
     /** 插件名称，用于日志标记和JS调用标识 */
-    val NAME = "QXBlePlugin"
+    val NAME = PLUGIN_NAME
 
     /** 蓝牙权限请求码 */
     private val REQUEST_CODE_BLE_PERMISSIONS: Int = 1001
@@ -296,12 +327,12 @@ class QXBlePlugin : IBridgePlugin {
             }
             // 开启/关闭特征值通知
             "notifyBLECharacteristicValueChange" -> {
-                params?.let {
-                    try {
-                        notifyBLECharacteristicValueChange(it, callback, webView)
-                    } catch (e: Exception) {
-                        callback?.onError(QXBridgeError.invalidParams("参数解析失败: ${e.message}"))
-                    }
+                try {
+                    notifyBLECharacteristicValueChange(params.orEmpty(), callback, webView)
+                } catch (e: SecurityException) {
+                    sendFailCallback(callback, QXBleErrorCode.PERMISSION_DENIED, "缺少蓝牙连接权限")
+                } catch (e: Exception) {
+                    sendFailCallback(callback, QXBleErrorCode.UNKNOWN_ERROR, "解析参数/调用方法异常：${e.message}")
                 }
                 true
             }
@@ -347,6 +378,7 @@ class QXBlePlugin : IBridgePlugin {
             }
             // 配置蓝牙参数
             val options = Options().apply {
+                setBleWrapperCallback(NotificationEvents)
                 logBleEnable = true                    // 开启日志输出，便于调试
                 throwBleException = true               // 抛出异常而非静默失败
                 autoConnect = false                    // 禁用自动重连（由上层控制）
@@ -471,9 +503,7 @@ class QXBlePlugin : IBridgePlugin {
     private fun includeSystemKnownDevices(bleInstance: Ble<BleDevice>, webView: IBridgeWebView?) {
         val activity = currentActivity?.get() ?: return
         val bluetoothManager = activity.getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager ?: return
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
-            ActivityCompat.checkSelfPermission(activity, Manifest.permission.BLUETOOTH_CONNECT) != PackageManager.PERMISSION_GRANTED
-        ) {
+        if (!hasConnectPermission(activity)) {
             return
         }
 
@@ -600,6 +630,9 @@ class QXBlePlugin : IBridgePlugin {
                     super.onServicesDiscovered(device, gatt)
                 }
                 override fun onConnectionChanged(device: BleDevice) {
+                    if (device.isDisconnected) {
+                        NotificationEvents.writes.failed(device.bleAddress, NOTIFY_DISCONNECTED)
+                    }
                     sendBleEvent(
                         webView,
                         QXBLEventType.ON_BLE_CONNECTION_STATE_CHANGE,
@@ -753,15 +786,11 @@ class QXBlePlugin : IBridgePlugin {
                     sendFailCallback(callback, QXBleErrorCode.PERIPHERAL_NIL, "当前Activity为空")
                     return
                 }
-                if (ActivityCompat.checkSelfPermission(
-                        activity,
-                        Manifest.permission.BLUETOOTH_CONNECT
-                    ) != PackageManager.PERMISSION_GRANTED
-                ) {
+                if (!hasConnectPermission(activity)) {
                     sendFailCallback(
                         callback,
                         QXBleErrorCode.PERMISSION_DENIED,
-                        "缺少BLUETOOTH_CONNECT权限，无法发现服务"
+                        "缺少蓝牙连接权限，无法发现服务"
                     )
                     return
                 }
@@ -931,93 +960,166 @@ class QXBlePlugin : IBridgePlugin {
         }
     }
 
-    private fun notifyBLECharacteristicValueChange(params: String, callback: IBridgeCallback?, webView: IBridgeWebView?) {
-        try {
-            val jsonParams = JSONObject(params)
-            val deviceMac = jsonParams.getString("deviceId")
-            val serviceUUID = jsonParams.getString("serviceId")
-            val characteristicUUID = jsonParams.getString("characteristicId")
-            val enable = jsonParams.getBoolean("enable")
-            val gattEnable = jsonParams.optBoolean("gatt", true)
+    // Android-BLE 是进程单例。通过其全局回调收数据，避免 enableNotifyByUuid 再写一次描述符。
+    private object NotificationEvents : BleWrapperCallback<BleDevice>() {
+        val writes = BleNotificationWrites<BluetoothGattDescriptor>()
+        val listeners = Collections.synchronizedMap(
+            WeakHashMap<BluetoothGattCharacteristic, WeakReference<IBridgeWebView>>()
+        )
 
-            // 验证设备连接状态
-            val device = ble?.connectedDevices?.find { it.bleAddress == deviceMac } ?: run {
-                sendFailCallback(callback, QXBleErrorCode.DEVICE_NOT_FOUND, "设备未连接")
-                return
-            }
+        override fun onChanged(device: BleDevice?, characteristic: BluetoothGattCharacteristic?) {
+            if (characteristic == null || device == null) return
+            val webView = listeners[characteristic]?.get() ?: return
+            dispatchValue(webView, device, characteristic)
+        }
 
-            // 启用或关闭 GATT 层通知（失败仅打印日志，不阻断后续流程）
-            if (gattEnable) {
-                runCatching {
-                    val bleClass = Ble::class.java
-                    val bleRequestImplField = bleClass.getDeclaredField("bleRequestImpl").apply { isAccessible = true }
-                    val bleRequestImpl = bleRequestImplField.get(ble) as? BleRequestImpl<*>
-                        ?: error("反射获取BleRequestImpl失败")
+        fun dispatchValue(webView: IBridgeWebView, device: BleDevice, characteristic: BluetoothGattCharacteristic) {
+            sendBleEvent(webView, QXBLEventType.ON_BLE_CHARACTERISTIC_VALUE_CHANGE, JSONObject().apply {
+                put("deviceId", device.bleAddress)
+                put("value", ByteUtils.bytes2HexStr(characteristic.value))
+                put("characteristicId", characteristic.uuid.toString())
+            })
+        }
 
-                    val gatt = bleRequestImpl.getBluetoothGatt(deviceMac)
-                        ?: error("Gatt实例为空")
+        override fun onDescWriteSuccess(device: BleDevice?, descriptor: BluetoothGattDescriptor?) {
+            if (device != null && descriptor != null) writes.succeeded(device.bleAddress, descriptor)
+        }
 
-                    val service = gatt.getService(UUID.fromString(serviceUUID))
-                        ?: error("未找到服务: $serviceUUID")
+        override fun onDescWriteFailed(device: BleDevice?, failedCode: Int) {
+            if (device != null) writes.failed(device.bleAddress, failedCode)
+        }
 
-                    val characteristic = service.getCharacteristic(UUID.fromString(characteristicUUID))
-                        ?: error("未找到特征: $characteristicUUID")
-
-                    val activity = currentActivity?.get()
-                        ?: error("当前Activity为空")
-
-                    if (ActivityCompat.checkSelfPermission(activity, Manifest.permission.BLUETOOTH_CONNECT) != PackageManager.PERMISSION_GRANTED) {
-                        error("缺少BLUETOOTH_CONNECT权限")
-                    }
-
-                    if (!gatt.setCharacteristicNotification(characteristic, enable)) {
-                        error("启用本地通知失败")
-                    }
-
-                    val descriptor = characteristic.getDescriptor(UUID.fromString("00002902-0000-1000-8000-00805f9b34fb"))
-                        ?: error("未找到CC'D描述符")
-
-                    val value = when {
-                        !enable -> BluetoothGattDescriptor.DISABLE_NOTIFICATION_VALUE
-                        (characteristic.properties and BluetoothGattCharacteristic.PROPERTY_NOTIFY) != 0 ->
-                            BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE
-                        (characteristic.properties and BluetoothGattCharacteristic.PROPERTY_INDICATE) != 0 ->
-                            BluetoothGattDescriptor.ENABLE_INDICATION_VALUE
-                        else -> error("特征不支持通知或指示")
-                    }
-                    descriptor.value = value
-                    if (gatt.writeDescriptor(descriptor)) {
-                        sendSuccessCallback(callback, JSONObject().apply {
-                            put("deviceId", deviceMac)
-                            put("serviceId", serviceUUID)
-                            put("characteristicId", characteristicUUID)
-                            put("enabled", enable)
-                        }, "CC'D描述符写入请求已发送")
-                        Log.d(NAME, "CC'D描述符写入请求已发送: enable=$enable")
-                    } else {
-                        sendFailCallback(callback, QXBleErrorCode.SYSTEM_ERROR, "CC'D描述符写入失败")
-                        error("CC'D描述符写入失败")
-                    }
-                }.onFailure { e ->
-                    Log.w(NAME, "gattEnable 处理失败（将继续注册通知回调）: ${e.message}")
-                    sendFailCallback(callback, QXBleErrorCode.SYSTEM_ERROR, "CC'D描述符写入失败")
-                }
-            }
-            // 注册通知回调监听（无论 gattEnable 是否成功均执行）
-            ble?.enableNotifyByUuid(device, enable, UUID.fromString(serviceUUID), UUID.fromString(characteristicUUID), bleNotifyCallback(webView))
-            sendSuccessCallback(callback, JSONObject().apply {
-                put("deviceId", deviceMac)
-                put("serviceId", serviceUUID)
-                put("characteristicId", characteristicUUID)
-                put("enabled", enable)
-            }, if (enable) "通知已启用" else "通知已关闭")
-
-        } catch (e: Exception) {
-            sendFailCallback(callback, QXBleErrorCode.UNKNOWN_ERROR, "解析参数/调用方法异常：${e.message ?: "未知错误"}")
-            e.printStackTrace()
+        override fun onNotifyFailed(device: BleDevice?, failedCode: Int) {
+            if (device != null) writes.failed(device.bleAddress, failedCode)
         }
     }
 
+    private fun hasConnectPermission(activity: Activity): Boolean =
+        ActivityCompat.checkSelfPermission(activity, bleConnectPermission(Build.VERSION.SDK_INT)) ==
+            PackageManager.PERMISSION_GRANTED
+
+    private fun notifyBLECharacteristicValueChange(params: String, callback: IBridgeCallback?, webView: IBridgeWebView?) {
+        val json = JSONObject(params)
+        val deviceId = json.getString("deviceId")
+        val serviceId = UUID.fromString(json.getString("serviceId"))
+        val characteristicId = UUID.fromString(json.getString("characteristicId"))
+        val enable = json.getBoolean("enable")
+        val activity = currentActivity?.get()
+            ?: return sendFailCallback(callback, QXBleErrorCode.PERIPHERAL_NIL, "当前Activity为空")
+        if (!hasConnectPermission(activity)) {
+            return sendFailCallback(callback, QXBleErrorCode.PERMISSION_DENIED, "缺少蓝牙连接权限")
+        }
+        val instance = ble
+        val device = instance?.connectedDevices?.firstOrNull { it.bleAddress == deviceId }
+            ?: return sendFailCallback(callback, QXBleErrorCode.DEVICE_NOT_FOUND, "设备未连接")
+
+        fun notifySuccess() {
+            sendSuccessCallback(callback, JSONObject().apply {
+                put("deviceId", deviceId)
+                put("serviceId", json.getString("serviceId"))
+                put("characteristicId", json.getString("characteristicId"))
+                put("enabled", enable)
+            }, if (enable) "通知已启用" else "通知已关闭")
+        }
+
+        // 兼容旧调用方指定的库模式，以及已由宿主自行初始化的 BLE 单例。
+        val hasGlobalListener = Ble.options().bleWrapperCallback === NotificationEvents
+        if (!json.optBoolean("gatt", true) || !hasGlobalListener) {
+            if (NotificationEvents.writes.isPending(deviceId)) {
+                return sendFailCallback(callback, QXBleErrorCode.SYSTEM_ERROR, "正在设置蓝牙通知，请稍后重试")
+            }
+            // 有全局回调时两条路径共用同一监听表，避免切换模式后旧监听仍向网页发送数据。
+            val sharedCharacteristic = if (hasGlobalListener) {
+                getBluetoothGatt(deviceId)?.getService(serviceId)?.getCharacteristic(characteristicId)
+            } else null
+            val forwardDirectly = sharedCharacteristic == null
+            val target = WeakReference(webView)
+            instance.enableNotifyByUuid(device, enable, serviceId, characteristicId, object : BleNotifyCallback<BleDevice>() {
+                override fun onChanged(source: BleDevice?, characteristic: BluetoothGattCharacteristic?) {
+                    if (!forwardDirectly || !enable) return
+                    if (source?.bleAddress != deviceId || characteristic?.uuid != characteristicId) return
+                    NotificationEvents.dispatchValue(target.get() ?: return, source, characteristic)
+                }
+            })
+            if (sharedCharacteristic != null) {
+                if (enable && webView != null) {
+                    NotificationEvents.listeners[sharedCharacteristic] = WeakReference(webView)
+                } else {
+                    NotificationEvents.listeners.remove(sharedCharacteristic)
+                }
+            }
+            return notifySuccess()
+        }
+
+        val gatt = getBluetoothGatt(deviceId)
+            ?: return sendFailCallback(callback, QXBleErrorCode.NO_CONNECTION, "蓝牙连接已断开")
+        val service = gatt.getService(serviceId)
+            ?: return sendFailCallback(callback, QXBleErrorCode.NO_SERVICE, "未找到通知服务")
+        val characteristic = service.getCharacteristic(characteristicId)
+            ?: return sendFailCallback(callback, QXBleErrorCode.NO_CHARACTERISTIC, "未找到通知特征")
+        val descriptor = characteristic.getDescriptor(UUID.fromString("00002902-0000-1000-8000-00805f9b34fb"))
+            ?: return sendFailCallback(callback, QXBleErrorCode.NO_CHARACTERISTIC, "未找到通知配置描述符 CCCD")
+        val value = when {
+            !enable -> BluetoothGattDescriptor.DISABLE_NOTIFICATION_VALUE
+            characteristic.properties and BluetoothGattCharacteristic.PROPERTY_NOTIFY != 0 ->
+                BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE
+            characteristic.properties and BluetoothGattCharacteristic.PROPERTY_INDICATE != 0 ->
+                BluetoothGattDescriptor.ENABLE_INDICATION_VALUE
+            else -> return sendFailCallback(callback, QXBleErrorCode.PROPERTY_NOT_SUPPORT, "特征不支持通知或指示")
+        }
+
+        val handler = android.os.Handler(android.os.Looper.getMainLooper())
+        val listeners = NotificationEvents.listeners
+        val previous = listeners[characteristic]
+        val timeoutToken = Any()
+        val request = NotificationEvents.writes.begin(deviceId, descriptor) { status ->
+            handler.removeCallbacksAndMessages(timeoutToken)
+            if (status == BluetoothGatt.GATT_SUCCESS) {
+                if (!enable) listeners.remove(characteristic)
+                notifySuccess()
+            } else {
+                if (previous == null || status == NOTIFY_DISCONNECTED) {
+                    listeners.remove(characteristic)
+                } else {
+                    listeners[characteristic] = previous
+                }
+                if (status != NOTIFY_DISCONNECTED) {
+                    runCatching { gatt.setCharacteristicNotification(characteristic, previous != null) }
+                }
+                when (status) {
+                    NOTIFY_DISCONNECTED -> sendFailCallback(callback, QXBleErrorCode.NO_CONNECTION, "设置通知时蓝牙已断开")
+                    NOTIFY_TIMEOUT -> sendFailCallback(callback, QXBleErrorCode.OPERATE_TIME_OUT, "CCCD 写入超时")
+                    NOTIFY_DENIED -> sendFailCallback(callback, QXBleErrorCode.PERMISSION_DENIED, "缺少蓝牙连接权限")
+                    NOTIFY_LOCAL_FAILURE -> sendFailCallback(callback, QXBleErrorCode.SYSTEM_ERROR, "设置本地蓝牙通知失败")
+                    NOTIFY_REJECTED -> sendFailCallback(callback, QXBleErrorCode.SYSTEM_ERROR, "CCCD 写入请求未被系统受理")
+                    else -> sendFailCallback(callback, QXBleErrorCode.SYSTEM_ERROR, "CCCD 写入失败，状态码=$status")
+                }
+            }
+        } ?: return sendFailCallback(callback, QXBleErrorCode.SYSTEM_ERROR, "正在设置蓝牙通知，请稍后重试")
+
+        handler.postAtTime({ request.timeout(NOTIFY_TIMEOUT) }, timeoutToken, android.os.SystemClock.uptimeMillis() + 5000L)
+        try {
+            if (!gatt.setCharacteristicNotification(characteristic, enable)) {
+                return request.finish(NOTIFY_LOCAL_FAILURE)
+            }
+            if (enable && webView != null) listeners[characteristic] = WeakReference(webView)
+            // 请求被受理后继续等待 onDescWriteSuccess / onDescWriteFailed。
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                val status = gatt.writeDescriptor(descriptor, value)
+                if (status != android.bluetooth.BluetoothStatusCodes.SUCCESS) request.finish(status)
+            } else {
+                @Suppress("DEPRECATION")
+                descriptor.value = value
+                @Suppress("DEPRECATION")
+                if (!gatt.writeDescriptor(descriptor)) request.finish(NOTIFY_REJECTED)
+            }
+        } catch (e: SecurityException) {
+            request.finish(NOTIFY_DENIED)
+        } catch (e: Exception) {
+            Log.w(NAME, "设置蓝牙通知异常", e)
+            request.finish(NOTIFY_REJECTED)
+        }
+    }
 
     /**
      * 通过反射获取 BluetoothGatt 实例
@@ -1037,55 +1139,23 @@ class QXBlePlugin : IBridgePlugin {
         }
     }
 
-    private fun bleNotifyCallback(webView: IBridgeWebView?): BleNotifyCallback<BleDevice> {
-        return object : BleNotifyCallback<BleDevice>(){
-            override fun onChanged(device: BleDevice?, characteristic: BluetoothGattCharacteristic?) {
-                Log.w(NAME, "notify-onChanged-${ByteUtils.bytes2HexStr(characteristic?.value)}")
-                sendBleEvent(
-                    webView,
-                    QXBLEventType.ON_BLE_CHARACTERISTIC_VALUE_CHANGE,
-                    JSONObject().apply {
-                        put("deviceId", device?.bleAddress)
-                        put("value", ByteUtils.bytes2HexStr(characteristic?.value))
-                        put("characteristicId", characteristic?.uuid.toString())
-                    }
-                )
-            }
-
-            override fun onNotifyCanceled(device: BleDevice?) {
-                Log.w(NAME, "notify-onNotifyCanceled")
-                super.onNotifyCanceled(device)
-
-            }
-
-            override fun onNotifyFailed(device: BleDevice?, failedCode: Int) {
-                Log.w(NAME, "notify-onNotifyFailed $failedCode")
-                super.onNotifyFailed(device, failedCode)
-
-            }
-
-            override fun onNotifySuccess(device: BleDevice?) {
-                Log.w(NAME, "notify-onNotifySuccess")
-                super.onNotifySuccess(device)
-
-            }
-        }
-    }
     private fun closeBluetoothAdapter(callback: IBridgeCallback?) {
         try {
             // 停止扫描
             ble?.stopScan()
             // 断开所有连接的设备
             ble?.connectedDevices?.forEach { device ->
+                NotificationEvents.writes.failed(device.bleAddress, NOTIFY_DISCONNECTED)
                 ble?.disconnect(device)
             }
             // 清空扫描到的设备列表
             scannedDevices.clear()
             scannedDevicesInfo.clear()
             systemKnownDevicesInfo.clear()
+            NotificationEvents.listeners.clear()
             // 释放蓝牙资源
             ble?.released()
-            // ble = null
+            ble = null
             sendSuccessCallback(
                 callback,
                 null,
@@ -1135,7 +1205,9 @@ class QXBlePlugin : IBridgePlugin {
             // 获取蓝牙状态
             val isEnabled = bluetoothAdapter.isEnabled
             val isDiscovering = try {
-                if (ActivityCompat.checkSelfPermission(activity, Manifest.permission.BLUETOOTH_SCAN) == PackageManager.PERMISSION_GRANTED) {
+                if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S ||
+                    ActivityCompat.checkSelfPermission(activity, Manifest.permission.BLUETOOTH_SCAN) == PackageManager.PERMISSION_GRANTED
+                ) {
                     bluetoothAdapter.isDiscovering
                 } else {
                     false
@@ -1393,11 +1465,8 @@ class QXBlePlugin : IBridgePlugin {
 
     private fun checkBluetoothEnable(activity: Activity) {
         val bluetoothAdapter = BluetoothAdapter.getDefaultAdapter()
-        if (bluetoothAdapter != null && !bluetoothAdapter.isEnabled) {
+        if (bluetoothAdapter != null && hasConnectPermission(activity) && !bluetoothAdapter.isEnabled) {
             val intent = Intent(BluetoothAdapter.ACTION_REQUEST_ENABLE)
-            if (ActivityCompat.checkSelfPermission(activity, Manifest.permission.BLUETOOTH_CONNECT) != PackageManager.PERMISSION_GRANTED) {
-                return
-            }
             ActivityCompat.startActivityForResult(activity, intent, REQUEST_ENABLE_BT, null)
         }
     }
@@ -1427,23 +1496,6 @@ class QXBlePlugin : IBridgePlugin {
         }
         Log.d(NAME, result.toString())
         callback.onError(result.toString())
-    }
-
-    /**
-     * 发送蓝牙事件到JS
-     */
-    private fun sendBleEvent(webView: IBridgeWebView?, eventType: QXBLEventType, params: JSONObject) {
-        val eventJson = params.apply {
-            put("eventName", eventType.value)
-        }
-        webView?.callJS(NAME, eventJson, object : IBridgeCallback {
-            override fun onSuccess(result: Any?) {
-                // Log.d(NAME, "事件[${eventType.value}]发送成功")
-            }
-            override fun onError(errMsg: String?) {
-                Log.e(NAME, "事件[${eventType.value}]发送失败: $errMsg")
-            }
-        })
     }
 
     /**
