@@ -84,10 +84,10 @@ dependencyResolutionManagement {
 在 app 模块的 `build.gradle`:
 
 ```gradle
-implementation 'com.energy.sdk:qx-hybrid:0.1.19'
+implementation 'com.energy.sdk:qx-hybrid:0.2.0'
 ```
 
-0.1.19 将 `com.jd.hybrid.QXWebViewActivity` 默认设为竖屏。宿主其他 Activity 的方向不变，H5 无需调用新协议。固定依赖 0.1.18 或更早版本的应用保持原有行为。使用动态版本的应用可能在重新构建时自动升级。
+0.1.19 起，`com.jd.hybrid.QXWebViewActivity` 默认设为竖屏。宿主其他 Activity 的方向不变，H5 无需调用新协议。固定依赖 0.1.18 或更早版本的应用保持原有行为。使用动态版本的应用可能在重新构建时自动升级。
 
 如果宿主在自己的清单中为同一 Activity 声明了其他方向，升级时需处理清单合并冲突。需要保留该方向的宿主可以在这项 Activity 声明上使用 `tools:replace="android:screenOrientation"`，并在清单根节点声明 `xmlns:tools="http://schemas.android.com/tools"`。
 
@@ -96,13 +96,19 @@ implementation 'com.energy.sdk:qx-hybrid:0.1.19'
 `com.google.zxing:core`、`com.journeyapps:zxing-android-embedded`、
 `com.github.aicareles:Android-BLE`、`com.google.code.gson:gson`、`kotlin-stdlib`。
 
-## 0.1.19 同版本更新
+## 0.2.0 更新
 
-本次发布的 `getSDKInfo` 返回 `apiLevel = 2`，新增网络、蓝牙开关、权限、前后台和系统交互能力，保留原有蓝牙接口。前后台监听会自动引入 `androidx.lifecycle:lifecycle-process:2.6.2`。
+`getSDKInfo` 返回 `apiLevel = 3`。`QXSystemPlugin` 新增亮度、震动、分享图片和选联系人，新增 `QXContainerPlugin`，提供返回历史、状态栏文字颜色、收起键盘和键盘高度监听。原有协议的返回结构不变，新增协议不需要宿主申请权限。
 
-示例在 `settings.gradle` 中固定到 [Maven 发布提交 535d3c6](https://github.com/gu0315/qx-hybrid-maven/commit/535d3c688ecfe0363690621538c2b5f959e5113b)，仅用于解析 `com.energy.sdk:qx-hybrid`。下一次更新时需要同时调整该提交和依赖版本。使用 `main` 地址的宿主需按上文刷新依赖。
+对应 tag `0.2.0`，AAR 的 SHA-256 为 `7cba0d81f4b44dcb0f1a68060a541227aa8b9f34b84ca2da5a9acde1b5eb75e9`。
 
-本次 AAR 的 SHA-256 为 `cee917ea9431fd415dd5c65302384bb1871efb74b597d42cf14c15aba45c076f`。需要复现覆盖前的包时，可将仓库地址末尾的 `main` 替换成 `74978b9aa06d32241fe310d7d9c0cb20890e3d9b`。
+## 0.1.20 更新
+
+`getSDKInfo` 返回 `apiLevel = 2`，新增网络、蓝牙开关、权限、前后台和系统交互能力，保留原有蓝牙接口，并修复蓝牙偶发误报“连接失败: 2030”。前后台监听会自动引入 `androidx.lifecycle:lifecycle-process:2.6.2`。
+
+对应 tag `0.1.20`，AAR 的 SHA-256 为 `675c45c49acc69b3db287233fda84bab446c93fafa580a21800ec976e45f2e09`。
+
+0.1.19 曾多次同版本覆盖，本机缓存里可能是旧包（`apiLevel = 1`），也可能是新包（`apiLevel = 2`），建议直接升级到 0.1.20。需要复现最后一次覆盖前的 0.1.19 时，可将仓库地址末尾的 `main` 替换成 `74978b9aa06d32241fe310d7d9c0cb20890e3d9b`。
 
 ## 本地验证
 

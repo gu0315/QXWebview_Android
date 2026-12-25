@@ -23,8 +23,7 @@ dependencyResolutionManagement {
         exclusiveContent {
             forRepository {
                 maven {
-                    // 0.1.19 曾同版本更新，固定发布提交以免命中旧包。
-                    url = uri('https://raw.githubusercontent.com/gu0315/qx-hybrid-maven/535d3c688ecfe0363690621538c2b5f959e5113b')
+                    url = uri('https://raw.githubusercontent.com/gu0315/qx-hybrid-maven/main')
                 }
             }
             filter { includeModule('com.energy.sdk', 'qx-hybrid') }
