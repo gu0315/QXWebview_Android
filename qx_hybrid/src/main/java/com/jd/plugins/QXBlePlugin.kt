@@ -37,6 +37,7 @@ import com.jd.jdbridge.base.IBridgeWebView
 import com.jd.jdbridge.base.callJS
 import com.jd.plugins.BleNotificationWrites
 import com.jd.plugins.bleConnectPermission
+import com.jd.plugins.canRetryBleConnect
 import com.jd.plugins.ClosureRegistry
 import com.jd.plugins.QXBLEventType
 import com.jd.plugins.QXBleErrorCode
@@ -382,7 +383,7 @@ class QXBlePlugin : IBridgePlugin {
                 logBleEnable = true                    // 开启日志输出，便于调试
                 throwBleException = true               // 抛出异常而非静默失败
                 autoConnect = false                    // 禁用自动重连（由上层控制）
-                connectFailedRetryCount = 10           // 连接失败重试次数
+                connectFailedRetryCount = 0            // 关闭库内重试，统一由 connectBle 重试，避免两边同时重连误报 2030
                 connectTimeout = 10000L                // 连接超时时间（10秒）
                 scanPeriod = 12000L                    // 扫描周期（12秒）
                 /*if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
@@ -646,7 +647,7 @@ class QXBlePlugin : IBridgePlugin {
 
                 override fun onConnectFailed(device: BleDevice, errorCode: Int) {
                     Log.w(NAME, "连接失败 attempt=$attempt, errorCode=$errorCode, deviceId=${device.bleAddress}")
-                    if (attempt < 2) {
+                    if (canRetryBleConnect(attempt, errorCode)) {
                         clearStaleConnection(device.bleAddress, device)
                         android.os.Handler(android.os.Looper.getMainLooper()).postDelayed({
                             doConnect(device, attempt + 1)

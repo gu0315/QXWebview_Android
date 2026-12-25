@@ -2,12 +2,19 @@ package com.jd.plugins
 
 import android.Manifest
 import android.os.Build
+import cn.com.heaton.blelibrary.ble.BleStates
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicReference
 
 internal fun bleConnectPermission(sdk: Int): String =
     if (sdk >= Build.VERSION_CODES.S) Manifest.permission.BLUETOOTH_CONNECT
     else Manifest.permission.BLUETOOTH
+
+// 133 等快速失败（2031/2032）最多连 4 次；超时等其他错误最多 2 次，避免 H5 等待过久。
+internal fun canRetryBleConnect(attempt: Int, errorCode: Int): Boolean {
+    val fastFailure = errorCode == BleStates.ConnectFailed || errorCode == BleStates.ConnectError
+    return attempt < if (fastFailure) 4 else 2
+}
 
 // Android-BLE 的描述符失败回调只有设备和状态码，每台设备只允许一个在途写入。
 internal class BleNotificationWrites<T : Any> {
