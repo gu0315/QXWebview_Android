@@ -66,6 +66,6 @@ dependencies {
     implementation libs.material.v190
     implementation libs.router
     // 添加对qx_hybrid模块的依赖，以使用JBridge和JDWebView功能
-    implementation project(':qx_hybrid')
+    implementation 'com.energy.sdk:qx-hybrid:0.1.19'
     // implementation(name: 'qx_hybrid-release', ext: 'aar')
 }

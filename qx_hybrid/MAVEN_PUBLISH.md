@@ -51,7 +51,7 @@ cd ~/qx-hybrid-maven && git add com/ && git commit -m "release qx-hybrid 0.1.11"
 但使用方的 Gradle 缓存不会自动失效,**必须同时通知对方刷新**:
 
 ```bash
-./gradlew --refresh-dependencies
+./gradlew --refresh-dependencies :app:assembleDebug
 ```
 
 或者直接删缓存目录:
@@ -96,7 +96,21 @@ implementation 'com.energy.sdk:qx-hybrid:0.1.19'
 `com.google.zxing:core`、`com.journeyapps:zxing-android-embedded`、
 `com.github.aicareles:Android-BLE`、`com.google.code.gson:gson`、`kotlin-stdlib`。
 
+## 0.1.19 同版本更新
+
+本次发布的 `getSDKInfo` 返回 `apiLevel = 2`，新增网络、蓝牙开关、权限、前后台和系统交互能力，保留原有蓝牙接口。前后台监听会自动引入 `androidx.lifecycle:lifecycle-process:2.6.2`。
+
+示例在 `settings.gradle` 中固定到 [Maven 发布提交 535d3c6](https://github.com/gu0315/qx-hybrid-maven/commit/535d3c688ecfe0363690621538c2b5f959e5113b)，仅用于解析 `com.energy.sdk:qx-hybrid`。下一次更新时需要同时调整该提交和依赖版本。使用 `main` 地址的宿主需按上文刷新依赖。
+
+本次 AAR 的 SHA-256 为 `cee917ea9431fd415dd5c65302384bb1871efb74b597d42cf14c15aba45c076f`。需要复现覆盖前的包时，可将仓库地址末尾的 `main` 替换成 `74978b9aa06d32241fe310d7d9c0cb20890e3d9b`。
+
 ## 本地验证
+
+示例默认使用已发布的 Maven 包。要联调本地 SDK 源码，可在构建时替换依赖。
+
+```bash
+./gradlew -I gradle/local-sdk.init.gradle :app:assembleDebug
+```
 
 本机默认 Java 不是 17 时,先指定 Java 17:
 
