@@ -1,5 +1,7 @@
 package com.jd.plugins
 
+import android.app.Activity
+import android.content.ActivityNotFoundException
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.ContentResolver
@@ -9,15 +11,21 @@ import android.content.Intent
 import android.graphics.BitmapFactory
 import android.net.Uri
 import android.os.Build
+import android.os.VibrationEffect
+import android.os.Vibrator
+import android.provider.ContactsContract.CommonDataKinds.Phone
 import android.provider.MediaStore
 import android.util.Base64
 import android.view.View
+import android.view.Window
 import androidx.activity.ComponentActivity
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.annotation.RequiresApi
+import androidx.core.content.FileProvider
 import com.jd.jdbridge.base.IBridgeCallback
 import com.jd.jdbridge.base.IBridgeWebView
 import org.json.JSONObject
+import java.io.File
 import java.util.UUID
 import kotlin.concurrent.thread
 
@@ -25,6 +33,11 @@ internal class QXSystemPlugin : QXPagePlugin("QXSystemPlugin") {
     private var screen: View? = null
     private var saving: IBridgeCallback? = null
     private var unregister: (() -> Unit)? = null
+    private val brightnessOwner = Any()
+    private var brightnessWindow: Window? = null
+    private var sharing: IBridgeCallback? = null
+    private var choosing: IBridgeCallback? = null
+    private var closeContacts: (() -> Unit)? = null
 
     override fun handle(webView: IBridgeWebView, context: Context, action: String, params: String?,
                         callback: IBridgeCallback) {
@@ -72,6 +85,55 @@ internal class QXSystemPlugin : QXPagePlugin("QXSystemPlugin") {
                 save(context, data, callback)
                 return
             }
+            "getScreenBrightness" -> {
+                val window = findActivity(context)?.window ?: return unsupported(callback)
+                callback.onSuccess(JSONObject().put("value", QXWindowBrightness.current(window)))
+                return
+            }
+            "setScreenBrightness" -> {
+                val value = (input?.opt("value") as? Number)?.toDouble() ?: return invalid(callback)
+                if (value != -1.0 && value !in 0.0..1.0) return invalid(callback)
+                val window = findActivity(context)?.window ?: return unsupported(callback)
+                if (value < 0) releaseBrightness()
+                else {
+                    QXWindowBrightness.hold(window, brightnessOwner, value.toFloat())
+                    brightnessWindow = window
+                }
+            }
+            "vibrate" -> {
+                val duration = when (input?.opt("type")) {
+                    "short" -> 30L
+                    "long" -> 400L
+                    else -> return invalid(callback)
+                }
+                val vibrator = context.getSystemService(Context.VIBRATOR_SERVICE) as? Vibrator
+                if (vibrator?.hasVibrator() != true) return unsupported(callback)
+                if (Build.VERSION.SDK_INT >= 26) {
+                    vibrator.vibrate(VibrationEffect.createOneShot(duration, VibrationEffect.DEFAULT_AMPLITUDE))
+                } else {
+                    @Suppress("DEPRECATION")
+                    vibrator.vibrate(duration)
+                }
+            }
+            "shareImage" -> {
+                val data = input?.opt("base64") as? String ?: return invalid(callback)
+                if (data.isEmpty() || data.length > 6990540) return invalid(callback)
+                if (sharing != null) {
+                    callback.onError(QXBridgeError.failure("已有图片正在分享"))
+                    return
+                }
+                sharing = callback
+                shareImage(context, data, input.opt("title") as? String, callback)
+                return
+            }
+            "chooseContact" -> {
+                if (choosing != null) {
+                    callback.onError(QXBridgeError.failure("已打开联系人选择"))
+                    return
+                }
+                chooseContact(context, callback)
+                return
+            }
             else -> {
                 callback.onError(QXBridgeError.unsupported())
                 return
@@ -82,6 +144,7 @@ internal class QXSystemPlugin : QXPagePlugin("QXSystemPlugin") {
 
     private fun success(callback: IBridgeCallback) = callback.onSuccess(JSONObject().put("success", true))
     private fun invalid(callback: IBridgeCallback) = callback.onError(QXBridgeError.invalidParams("参数无效"))
+    private fun unsupported(callback: IBridgeCallback) = callback.onError(QXBridgeError.unsupported())
 
     // 仅释放本页主动设置的标记。View 不可见时 Android 自行撤销亮屏效果。
     private fun releaseScreen() {
@@ -89,8 +152,18 @@ internal class QXSystemPlugin : QXPagePlugin("QXSystemPlugin") {
         screen = null
     }
 
+    private fun releaseBrightness() {
+        brightnessWindow?.let { QXWindowBrightness.release(it, brightnessOwner) }
+        brightnessWindow = null
+    }
+
     override fun clear() {
         releaseScreen()
+        releaseBrightness()
+        sharing = null
+        closeContacts?.invoke()
+        closeContacts = null
+        choosing = null
         unregister?.invoke()
         unregister = null
         saving = null
@@ -166,6 +239,98 @@ internal class QXSystemPlugin : QXPagePlugin("QXSystemPlugin") {
             QXBridgeError.failure("保存图片失败")
         }
         main.post { finish(callback, error) }
+    }
+
+    private fun shareImage(context: Context, data: String, title: String?, callback: IBridgeCallback) {
+        val app = context.applicationContext
+        thread(name = "QXShareImage") {
+            val photo = runCatching { decode(data) }.getOrNull()
+            val uri = photo?.let { runCatching { cacheForShare(app, it) }.getOrNull() }
+            main.post {
+                if (sharing !== callback) return@post
+                sharing = null
+                val activity = findActivity(context)
+                when {
+                    photo == null -> callback.onError(QXBridgeError.invalidParams("图片无效或超过 5 MB"))
+                    uri == null -> callback.onError(QXBridgeError.failure("图片写入失败"))
+                    activity == null || activity.isFinishing || activity.isDestroyed ->
+                        callback.onError(QXBridgeError.unsupported("页面无法分享"))
+                    else -> try {
+                        val intent = Intent(Intent.ACTION_SEND).apply {
+                            type = photo.mime
+                            putExtra(Intent.EXTRA_STREAM, uri)
+                            putExtra(Intent.EXTRA_SUBJECT, title)
+                            clipData = ClipData.newRawUri("", uri)
+                            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                        }
+                        activity.startActivity(Intent.createChooser(intent, title))
+                        success(callback)
+                    } catch (_: Exception) {
+                        callback.onError(QXBridgeError.failure("系统调用失败"))
+                    }
+                }
+            }
+        }
+    }
+
+    // 接收方可能在页面关闭后才读取，文件留到之后的分享再清理。
+    private fun cacheForShare(context: Context, photo: Photo): Uri {
+        val dir = File(context.cacheDir, "qx_share").apply { mkdirs() }
+        val expired = System.currentTimeMillis() - 24 * 60 * 60 * 1000L
+        dir.listFiles()?.forEach { if (it.lastModified() < expired) it.delete() }
+        val file = File(dir, photo.name)
+        file.writeBytes(photo.bytes)
+        return FileProvider.getUriForFile(context, context.packageName + ".qxfileprovider", file)
+    }
+
+    private fun chooseContact(context: Context, callback: IBridgeCallback) {
+        val activity = findActivity(context) as? ComponentActivity
+        if (activity == null || activity.isFinishing || activity.isDestroyed) return unsupported(callback)
+        choosing = callback
+        val resolver = context.applicationContext.contentResolver
+        try {
+            val launcher = activity.activityResultRegistry.register(
+                "qx-contact-" + UUID.randomUUID(), ActivityResultContracts.StartActivityForResult()
+            ) { result ->
+                val uri = result.data?.data
+                if (result.resultCode != Activity.RESULT_OK || uri == null) {
+                    finishContact(callback) { it.onError(QXBridgeError.cancelled("已取消选择")) }
+                } else thread(name = "QXReadContact") { readContact(resolver, uri, callback) }
+            }
+            closeContacts = { launcher.unregister() }
+            // 按号码选取时，系统只临时授权读取选中的这一条，无需通讯录权限。
+            launcher.launch(Intent(Intent.ACTION_PICK).setType(Phone.CONTENT_TYPE))
+        } catch (_: ActivityNotFoundException) {
+            finishContact(callback) { unsupported(it) }
+        } catch (_: Exception) {
+            finishContact(callback) { it.onError(QXBridgeError.failure("无法打开联系人选择")) }
+        }
+    }
+
+    private fun readContact(resolver: ContentResolver, uri: Uri, callback: IBridgeCallback) {
+        var error = QXBridgeError.failure("读取联系人失败")
+        val contact = try {
+            resolver.query(uri, arrayOf(Phone.DISPLAY_NAME, Phone.NUMBER), null, null, null)?.use {
+                if (!it.moveToFirst()) null
+                else JSONObject().put("name", it.getString(0).orEmpty()).put("phone", it.getString(1).orEmpty())
+            }
+        } catch (_: SecurityException) {
+            error = QXBridgeError.noPermission("没有读取权限")
+            null
+        } catch (_: Exception) {
+            null
+        }
+        main.post {
+            finishContact(callback) { if (contact != null) it.onSuccess(contact) else it.onError(error) }
+        }
+    }
+
+    private fun finishContact(callback: IBridgeCallback, reply: (IBridgeCallback) -> Unit) {
+        if (choosing !== callback) return
+        closeContacts?.invoke()
+        closeContacts = null
+        choosing = null
+        reply(callback)
     }
 
     private fun writeBytes(resolver: ContentResolver, uri: Uri, photo: Photo) {

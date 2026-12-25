@@ -57,7 +57,8 @@ class QXBasePlugin : IBridgePlugin {
          * 旧版 SDK 没有 getSDKInfo,调用返回 action not found,H5 据此视为 apiLevel 0。
          */
         // 2 = 网络状态、权限管理、应用前后台、系统交互和独立蓝牙开关监听。
-        private const val API_LEVEL = 2
+        // 3 = 屏幕亮度、震动、联系人选择、图片分享和容器能力。
+        private const val API_LEVEL = 3
 
         internal fun supportsPageAction(name: String, action: String?): Boolean =
             action != null && SUPPORTED_ACTIONS[name]?.contains(action) == true
@@ -67,7 +68,13 @@ class QXBasePlugin : IBridgePlugin {
             "QXNetworkPlugin" to listOf("getNetworkStatus", "subscribeNetworkStatus", "unsubscribeNetworkStatus"),
             "QXPermissionPlugin" to listOf("checkPermission", "requestPermission"),
             "QXAppStatePlugin" to listOf("getAppState", "subscribeAppState", "unsubscribeAppState"),
-            "QXSystemPlugin" to listOf("setClipboardData", "share", "saveImageToAlbum", "setKeepScreenOn"),
+            "QXSystemPlugin" to listOf(
+                "setClipboardData", "share", "saveImageToAlbum", "setKeepScreenOn", "getScreenBrightness",
+                "setScreenBrightness", "vibrate", "shareImage", "chooseContact",
+            ),
+            "QXContainerPlugin" to listOf(
+                "canGoBack", "setStatusBarStyle", "hideKeyboard", "subscribeKeyboardHeight", "unsubscribeKeyboardHeight",
+            ),
             "QXBluetoothStatePlugin" to listOf("subscribeBluetoothAdapterState", "unsubscribeBluetoothAdapterState"),
             "QXBasePlugin" to listOf(
                 "scanQRCode", "goBack", "closeWebView", "getDeviceInfo", "location", "downloadAndOpenFile",

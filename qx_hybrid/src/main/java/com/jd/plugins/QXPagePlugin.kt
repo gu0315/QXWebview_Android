@@ -77,7 +77,7 @@ internal abstract class QXStatusPlugin(name: String, private val topic: String,
         when (action) {
             query -> callback.onSuccess(snapshot(app))
             "unsubscribe$topic" -> {
-                clear()
+                stop()
                 callback.onSuccess(JSONObject().put("subscribed", false))
             }
             "subscribe$topic" -> {
@@ -99,7 +99,7 @@ internal abstract class QXStatusPlugin(name: String, private val topic: String,
                     last = initial.toString()
                     callback.onSuccess(JSONObject().put("subscribed", true).put("state", initial))
                 } catch (e: Exception) {
-                    clear()
+                    stop()
                     throw e
                 }
             }
@@ -107,7 +107,9 @@ internal abstract class QXStatusPlugin(name: String, private val topic: String,
         }
     }
 
-    override fun clear() {
+    override fun clear() = stop()
+
+    private fun stop() {
         revision++
         runCatching { cancel?.invoke() }
         cancel = null

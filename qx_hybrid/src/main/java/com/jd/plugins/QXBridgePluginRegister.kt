@@ -46,7 +46,7 @@ object QXBridgePluginRegister {
             view.pagePlugins.forEach { it.destroy() }
             view.pagePlugins = listOf(
                 QXNetworkPlugin(), QXBluetoothStatePlugin(), QXPermissionPlugin(blePlugin.getBlePermissions()),
-                QXAppStatePlugin(), QXSystemPlugin()
+                QXAppStatePlugin(), QXSystemPlugin(), QXContainerPlugin()
             )
             view.pagePlugins.forEach { registerPlugin(view, it.name, it) }
         }
