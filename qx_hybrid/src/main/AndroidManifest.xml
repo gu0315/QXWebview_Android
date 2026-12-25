@@ -7,6 +7,7 @@
         android:name="android.hardware.camera.autofocus"
         android:required="false" />
 
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <!-- 相机权限，用于二维码扫描 -->
     <uses-permission android:name="android.permission.CAMERA" />
     <!-- 扫码成功短振动（与 iOS 反馈一致） -->
@@ -84,6 +85,13 @@
             android:exported="false"
             android:screenOrientation="portrait"
             android:theme="@style/Theme.AppCompat.Light.NoActionBar" />
+
+        <!-- 新版通用权限独立申请，避免占用旧蓝牙、扫码和定位的权限回调。 -->
+        <activity
+            android:name="com.jd.plugins.QXPermissionActivity"
+            android:exported="false"
+            android:configChanges="orientation|screenSize|keyboardHidden"
+            android:theme="@style/Theme.QX.Translucent" />
 
         <!-- 选图/拍照中转Activity（无 UI，透明） -->
         <activity

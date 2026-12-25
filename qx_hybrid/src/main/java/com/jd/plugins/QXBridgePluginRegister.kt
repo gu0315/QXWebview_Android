@@ -42,6 +42,14 @@ object QXBridgePluginRegister {
         webView?.let { registerPlugin(it, blePlugin.NAME, blePlugin) }
         webView?.let { registerPlugin(it, "QXHostBridgePlugin", hostBridgePlugin) }
         webView?.let { registerPlugin(it, QXLifecyclePlugin.NAME, lifecyclePlugin) }
+        webView?.let { view ->
+            view.pagePlugins.forEach { it.destroy() }
+            view.pagePlugins = listOf(
+                QXNetworkPlugin(), QXBluetoothStatePlugin(), QXPermissionPlugin(blePlugin.getBlePermissions()),
+                QXAppStatePlugin(), QXSystemPlugin()
+            )
+            view.pagePlugins.forEach { registerPlugin(view, it.name, it) }
+        }
         return hostBridgePlugin
     }
 

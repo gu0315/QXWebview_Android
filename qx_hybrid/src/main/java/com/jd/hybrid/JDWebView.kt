@@ -40,6 +40,7 @@ import com.jd.jdbridge.JDBridgeManager
 import com.jd.jdbridge.base.IBridgeWebView
 import com.jd.jdbridge.base.IProxy
 import com.jd.jdbridge.base.runOnMain
+import com.jd.plugins.QXPagePlugin
 
 open class JDWebView : WebView, IBridgeWebView {
     companion object {
@@ -68,6 +69,7 @@ open class JDWebView : WebView, IBridgeWebView {
             : super(context, attrs, defStyleAttr, defStyleRes)
 
     private val jdBridgeInstaller: JDBridgeInstaller = JDBridgeInstaller()
+    internal var pagePlugins: List<QXPagePlugin> = emptyList()
 
     final override val view: View
         get() = this
@@ -134,9 +136,23 @@ open class JDWebView : WebView, IBridgeWebView {
         })
     }
 
+    /** 自定义 WebViewClient 在 onPageStarted 转调，覆盖网页内跳转和历史导航。 */
+    fun resetPageCapabilities() {
+        pagePlugins.forEach { it.resetPage() }
+    }
+
+    private fun prepareNavigation(target: String) {
+        if (target.startsWith("javascript:", ignoreCase = true)) return
+        val current = url
+        if (current != null && target != current &&
+            target.substringBefore('#') == current.substringBefore('#')) return
+        resetPageCapabilities()
+    }
+
     override fun loadUrl(url: String) {
         jdBridgeInstaller.loadUrl(url)
         runOnMain (Runnable {
+            prepareNavigation(url)
             super.loadUrl(url)
         })
     }
@@ -144,6 +160,7 @@ open class JDWebView : WebView, IBridgeWebView {
     override fun loadUrl(url: String, additionalHttpHeaders: MutableMap<String, String>) {
         jdBridgeInstaller.loadUrl(url)
         runOnMain (Runnable {
+            prepareNavigation(url)
             super.loadUrl(url, additionalHttpHeaders)
         })
     }
@@ -151,6 +168,7 @@ open class JDWebView : WebView, IBridgeWebView {
     override fun reload() {
         jdBridgeInstaller.reload()
         runOnMain (Runnable {
+            resetPageCapabilities()
             super.reload()
         })
     }

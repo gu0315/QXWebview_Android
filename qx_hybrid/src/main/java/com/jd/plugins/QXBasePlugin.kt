@@ -56,10 +56,19 @@ class QXBasePlugin : IBridgePlugin {
          * 能力级别:H5 用来判断可用的新能力。1 = getSDKInfo / getSafeAreaInsets / canOpenUrl / closeWebView(三端一致)。
          * 旧版 SDK 没有 getSDKInfo,调用返回 action not found,H5 据此视为 apiLevel 0。
          */
-        private const val API_LEVEL = 1
+        // 2 = 网络状态、权限管理、应用前后台、系统交互和独立蓝牙开关监听。
+        private const val API_LEVEL = 2
+
+        internal fun supportsPageAction(name: String, action: String?): Boolean =
+            action != null && SUPPORTED_ACTIONS[name]?.contains(action) == true
 
         /** 各插件支持的 action(与各插件 execute 的分支保持同步) */
         private val SUPPORTED_ACTIONS: Map<String, List<String>> = mapOf(
+            "QXNetworkPlugin" to listOf("getNetworkStatus", "subscribeNetworkStatus", "unsubscribeNetworkStatus"),
+            "QXPermissionPlugin" to listOf("checkPermission", "requestPermission"),
+            "QXAppStatePlugin" to listOf("getAppState", "subscribeAppState", "unsubscribeAppState"),
+            "QXSystemPlugin" to listOf("setClipboardData", "share", "saveImageToAlbum", "setKeepScreenOn"),
+            "QXBluetoothStatePlugin" to listOf("subscribeBluetoothAdapterState", "unsubscribeBluetoothAdapterState"),
             "QXBasePlugin" to listOf(
                 "scanQRCode", "goBack", "closeWebView", "getDeviceInfo", "location", "downloadAndOpenFile",
                 "openMap", "setNavigationBarStyle", "openWebView", "closeWithResult", "openUrl", "chooseImage",

@@ -176,6 +176,7 @@ open class QXWebViewActivity : AppCompatActivity() {
         }
         QXBridgePluginRegister.unregisterHostBridgePlugin(registeredHostBridgePlugin)
         registeredHostBridgePlugin = null
+        webView.pagePlugins.forEach { it.destroy() }
         QXLifecyclePlugin.clear(webView)
         initialLoadingHandler.removeCallbacks(initialLoadingTimeoutRunnable)
         super.onDestroy()
@@ -245,6 +246,7 @@ open class QXWebViewActivity : AppCompatActivity() {
 
             override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
                 super.onPageStarted(view, url, favicon)
+                webView.resetPageCapabilities()
                 showInitialLoading()
             }
 

@@ -1,0 +1,10 @@
+// 可选的本地回归入口，不改 Demo 默认依赖。用 ./gradlew -I gradle/local-sdk.init.gradle :app:assembleDebug
+allprojects { proj ->
+    if (proj.path == ':app') {
+        proj.configurations.configureEach {
+            resolutionStrategy.dependencySubstitution {
+                substitute module('com.energy.sdk:qx-hybrid') using project(':qx_hybrid')
+            }
+        }
+    }
+}
