@@ -93,6 +93,8 @@ open class QXWebViewActivity : AppCompatActivity() {
         private const val STATUS_BAR_DEFAULT_DP = 24
         private const val INITIAL_LOADING_TIMEOUT_MS = 10000L
 
+        internal const val EXTRA_SHOW_RELOAD = "qx_show_reload_button"
+        internal const val EXTRA_CHILD = "qx_child"
         const val EXTRA_URL = "extra_url"
         const val EXTRA_IMMERSIVE = "extra_immersive"
         const val EXTRA_SHOW_NAV_BAR = "extra_show_nav_bar"
@@ -113,6 +115,20 @@ open class QXWebViewActivity : AppCompatActivity() {
         @JvmStatic
         var enableWebDownload = false
 
+        /** 原生首页空闲时可选调用。不能在宿主设置 WebView 数据目录之前调用。 */
+        @JvmStatic
+        fun warmUp(context: android.content.Context) {
+            if (Looper.myLooper() != Looper.getMainLooper()) {
+                val app = context.applicationContext
+                Handler(Looper.getMainLooper()).post { warmUp(app) }
+                return
+            }
+            if (!warmed) warmed = runCatching {
+                android.webkit.WebSettings.getDefaultUserAgent(context.applicationContext)
+            }.isSuccess
+        }
+        private var warmed = false
+
         private const val REQ_WEB_FILE_CHOOSER = 0x5E01
         private const val REQ_WEB_GEOLOCATION = 0x5E02
 
@@ -129,8 +145,13 @@ open class QXWebViewActivity : AppCompatActivity() {
     private lateinit var navBar: RelativeLayout
     private lateinit var titleView: TextView
     private lateinit var backBtn: TextView
+    private var actions: QXNavigationActions? = null
+    private var actionWidth = 0
     private var initialLoadingView: View? = null
     private val initialLoadingHandler = Handler(Looper.getMainLooper())
+    private val recovery by lazy {
+        QXPageRecovery(root, intent.getBooleanExtra(EXTRA_SHOW_RELOAD, true), { webView }, { hideInitialLoading() }, { loadUrl(it) })
+    }
     private val initialLoadingTimeoutRunnable = Runnable { hideInitialLoading() }
 
     private var isImmersive = false
@@ -197,6 +218,7 @@ open class QXWebViewActivity : AppCompatActivity() {
         webView.pagePlugins.forEach { it.destroy() }
         QXLifecyclePlugin.clear(webView)
         initialLoadingHandler.removeCallbacks(initialLoadingTimeoutRunnable)
+        recovery.clear()
         super.onDestroy()
     }
 
@@ -227,19 +249,25 @@ open class QXWebViewActivity : AppCompatActivity() {
     }
 
     fun loadUrl(url: String) {
+        // 部分 WebView 对无正文的 5xx 在 onPageStarted 之前就报告失败。
+        recovery.begin(url)
         webView.loadUrl(url)
     }
 
-    private fun initViews() {
+    private fun attachWebView() {
         webView = createWebView()
         setupUA()
         setupWebChromeClient()
         setupWebViewClient()
         setupWebDownload()
-        root.addView(webView, FrameLayout.LayoutParams(
+        root.addView(webView, 0, FrameLayout.LayoutParams(
             FrameLayout.LayoutParams.MATCH_PARENT,
             FrameLayout.LayoutParams.MATCH_PARENT
         ))
+    }
+
+    private fun initViews() {
+        attachWebView()
         initInitialLoadingView()
         initNavBar()
         updateLayout()
@@ -268,17 +296,63 @@ open class QXWebViewActivity : AppCompatActivity() {
             override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
                 super.onPageStarted(view, url, favicon)
                 navigationClick++
+                if (view !== webView) return
+                if (recovery.failedBeforeStart(url)) return
+                recovery.begin(url, fromCallback = true)
                 webView.resetPageCapabilities()
                 showInitialLoading()
             }
 
             override fun onPageCommitVisible(view: WebView?, url: String?) {
                 super.onPageCommitVisible(view, url)
+                if (view === webView) recovery.committed(url)
             }
 
             override fun onPageFinished(view: WebView?, url: String?) {
                 super.onPageFinished(view, url)
-                hideInitialLoading()
+                if (view === webView && recovery.matches(url)) hideInitialLoading()
+            }
+
+            @RequiresApi(23)
+            override fun onReceivedError(view: WebView, request: WebResourceRequest, error: android.webkit.WebResourceError) {
+                if (view === webView && request.isForMainFrame && error.errorCode != ERROR_UNSUPPORTED_SCHEME) {
+                    recovery.failed(request.url.toString(), systemError = true)
+                }
+            }
+
+            @Suppress("OVERRIDE_DEPRECATION")
+            override fun onReceivedError(view: WebView, code: Int, description: String?, failingUrl: String?) {
+                if (Build.VERSION.SDK_INT < 23 && view === webView && code != ERROR_UNSUPPORTED_SCHEME) {
+                    recovery.failed(failingUrl, systemError = true)
+                }
+            }
+
+            @RequiresApi(23)
+            override fun onReceivedHttpError(view: WebView, request: WebResourceRequest, response: android.webkit.WebResourceResponse) {
+                if (view === webView && request.isForMainFrame && response.statusCode >= 400) {
+                    val emptyBody = response.responseHeaders?.entries?.any {
+                        it.key.equals("Content-Length", ignoreCase = true) && it.value == "0"
+                    } == true
+                    recovery.failed(request.url.toString(), systemError = emptyBody)
+                }
+            }
+
+            @RequiresApi(26)
+            override fun onRenderProcessGone(view: WebView, detail: android.webkit.RenderProcessGoneDetail): Boolean {
+                if (view !== webView) return true
+                // 崩溃后的 WebView 不能再调用。只重建实例，保留 Activity、导航栏和父页回传。
+                navigationClick++
+                stopNavigationTimeout()
+                QXBridgePluginRegister.unregisterHostBridgePlugin(registeredHostBridgePlugin)
+                QXLifecyclePlugin.clear(webView)
+                webView.pagePlugins.forEach { it.destroy() }
+                root.removeView(view)
+                view.destroy()
+                attachWebView()
+                updateLayout()
+                registeredHostBridgePlugin = QXBridgePluginRegister.registerAllPlugins(webView)
+                recovery.rendererGone()
+                return true
             }
         }
     }
@@ -560,6 +634,10 @@ open class QXWebViewActivity : AppCompatActivity() {
         initialLoadingHandler.postDelayed(initialLoadingTimeoutRunnable, INITIAL_LOADING_TIMEOUT_MS)
     }
 
+    internal fun firstRendered() {
+        recovery.ready()
+    }
+
     fun hideInitialLoading() {
         initialLoadingHandler.removeCallbacks(initialLoadingTimeoutRunnable)
         initialLoadingView?.visibility = View.GONE
@@ -599,6 +677,18 @@ open class QXWebViewActivity : AppCompatActivity() {
         applyNavigationBarStyle(resolveNavigationBarStyle())
     }
 
+    internal fun containerInfo(): JSONObject {
+        val insets = ViewCompat.getRootWindowInsets(root)
+        val status = insets?.getInsets(WindowInsetsCompat.Type.statusBars())?.top ?: getStatusBarHeight()
+        return JSONObject()
+            .put("navigationBarVisible", isNavBarVisible)
+            .put("navigationBarHeight", if (isNavBarVisible) NAV_BAR_HEIGHT_DP else 0)
+            .put("statusBarHeight", Math.round(status / resources.displayMetrics.density))
+            .put("immersive", isImmersive)
+            .put("canGoBack", webView.canGoBack())
+            .put("isRootPage", !intent.getBooleanExtra(EXTRA_CHILD, false))
+    }
+
     internal fun configureNavigation(fields: JSONObject?): Boolean {
         val config = (navigationOptions ?: QXNavigationOptions()).merge(fields) ?: return false
         if (navigationOptions == null) {
@@ -613,6 +703,21 @@ open class QXWebViewActivity : AppCompatActivity() {
         titleView.setSingleLine()
         titleView.ellipsize = android.text.TextUtils.TruncateAt.END
         titleView.gravity = Gravity.CENTER
+        if (config.rightButtons.isNotEmpty() || actions != null) {
+            val group = actions ?: QXNavigationActions(this).also {
+                actions = it
+                navBar.addView(it, RelativeLayout.LayoutParams(RelativeLayout.LayoutParams.WRAP_CONTENT, dp2px(48f)).apply {
+                    addRule(RelativeLayout.ALIGN_PARENT_END)
+                    addRule(RelativeLayout.CENTER_VERTICAL)
+                })
+            }
+            actionWidth = group.bind(config.rightButtons) { id ->
+                if (!isFinishing && !isDestroyed) {
+                    val detail = JSONObject().put("id", id)
+                    webView.evaluateJavascript("window.dispatchEvent(new CustomEvent('qxNavigationAction',{detail:$detail}))", null)
+                }
+            }
+        }
         showBackButton(config)
         backBtn.setOnClickListener {
             if (isFinishing || isDestroyed) return@setOnClickListener
@@ -677,7 +782,8 @@ open class QXWebViewActivity : AppCompatActivity() {
         backBtn.layoutParams = backBtn.layoutParams.apply { width = side }
         titleView.layoutParams = (titleView.layoutParams as RelativeLayout.LayoutParams).apply {
             width = RelativeLayout.LayoutParams.MATCH_PARENT
-            setMargins(side, 0, side, 0)
+            val margin = maxOf(side, actionWidth)
+            setMargins(margin, 0, margin, 0)
         }
     }
 

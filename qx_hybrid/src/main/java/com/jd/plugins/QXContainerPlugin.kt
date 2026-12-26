@@ -48,6 +48,11 @@ internal class QXContainerPlugin : QXStatusPlugin("QXContainerPlugin", "Keyboard
                     callback.onSuccess(JSONObject().put("success", true))
                 } else callback.onError(QXBridgeError.invalidParams("导航栏参数无效"))
             }
+            "getContainerInfo" -> {
+                val owner = findActivity(context) as? com.jd.hybrid.QXWebViewActivity
+                if (owner == null) callback.onError(QXBridgeError.unsupported())
+                else callback.onSuccess(owner.containerInfo())
+            }
             "canGoBack" -> {
                 val page = webView.view as? WebView
                 callback.onSuccess(JSONObject().put("canGoBack", page?.canGoBack() == true))

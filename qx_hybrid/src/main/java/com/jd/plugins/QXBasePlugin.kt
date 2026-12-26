@@ -58,8 +58,8 @@ class QXBasePlugin : IBridgePlugin {
          */
         // 2 = 网络状态、权限管理、应用前后台、系统交互和独立蓝牙开关监听。
         // 3 = 屏幕亮度、震动、联系人选择、图片分享和容器能力。
-        // 4 = 可配置原生导航栏与当前历史项替换。
-        private const val API_LEVEL = 4
+        // 4 = 可配置原生导航栏与当前历史项替换。5 = 容器信息和右侧按钮。
+        private const val API_LEVEL = 5
 
         internal fun supportsPageAction(name: String, action: String?): Boolean =
             action != null && SUPPORTED_ACTIONS[name]?.contains(action) == true
@@ -74,7 +74,7 @@ class QXBasePlugin : IBridgePlugin {
                 "setScreenBrightness", "vibrate", "shareImage", "chooseContact",
             ),
             "QXContainerPlugin" to listOf(
-                "setNavigationBar", "replaceWebView", "canGoBack", "setStatusBarStyle", "hideKeyboard", "subscribeKeyboardHeight", "unsubscribeKeyboardHeight",
+                "getContainerInfo", "setNavigationBar", "replaceWebView", "canGoBack", "setStatusBarStyle", "hideKeyboard", "subscribeKeyboardHeight", "unsubscribeKeyboardHeight",
             ),
             "QXBluetoothStatePlugin" to listOf("subscribeBluetoothAdapterState", "unsubscribeBluetoothAdapterState"),
             "QXBasePlugin" to listOf(
@@ -321,7 +321,7 @@ class QXBasePlugin : IBridgePlugin {
         webView: IBridgeWebView?,
         callback: IBridgeCallback?
     ) {
-        (webView?.view?.context as? QXWebViewActivity)?.hideInitialLoading()
+        (webView?.view?.context as? QXWebViewActivity)?.firstRendered()
         callback?.onSuccess(JSONObject().apply { put("success", true) })
     }
 
@@ -993,6 +993,10 @@ class QXBasePlugin : IBridgePlugin {
         } else {
             null
         }
+        if (jsonObj.has("showReloadButton") && jsonObj.opt("showReloadButton") !is Boolean) {
+            callback?.onError(QXBridgeError.invalidParams("showReloadButton 必须为布尔值"))
+            return
+        }
         val navigation = jsonObj.optJSONObject("navigationBar")
         if (jsonObj.has("navigationBar") && com.jd.hybrid.QXNavigationOptions().merge(navigation) == null) {
             callback?.onError(QXBridgeError.invalidParams("navigationBar 参数无效"))
@@ -1011,6 +1015,8 @@ class QXBasePlugin : IBridgePlugin {
 
         val pageId = java.util.UUID.randomUUID().toString()
         val intent = Intent(launchContext, QXWebViewActivity::class.java).apply {
+            putExtra(QXWebViewActivity.EXTRA_CHILD, true)
+            putExtra(QXWebViewActivity.EXTRA_SHOW_RELOAD, jsonObj.optBoolean("showReloadButton", true))
             putExtra(QXWebViewActivity.EXTRA_URL, finalUrl)
             navigation?.let { putExtra(QXWebViewActivity.EXTRA_NAVIGATION, it.toString()) }
             if (forResult) {

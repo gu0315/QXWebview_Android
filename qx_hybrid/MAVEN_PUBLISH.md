@@ -84,7 +84,7 @@ dependencyResolutionManagement {
 在 app 模块的 `build.gradle`:
 
 ```gradle
-implementation 'com.energy.sdk:qx-hybrid:0.2.1'
+implementation 'com.energy.sdk:qx-hybrid:0.2.2'
 ```
 
 0.1.19 起，`com.jd.hybrid.QXWebViewActivity` 默认设为竖屏。宿主其他 Activity 的方向不变，H5 无需调用新协议。固定依赖 0.1.18 或更早版本的应用保持原有行为。使用动态版本的应用可能在重新构建时自动升级。
@@ -95,6 +95,12 @@ implementation 'com.energy.sdk:qx-hybrid:0.2.1'
 `androidx.core:core-ktx`、`androidx.webkit:webkit`、`androidx.exifinterface`、
 `com.google.zxing:core`、`com.journeyapps:zxing-android-embedded`、
 `com.github.aicareles:Android-BLE`、`com.google.code.gson:gson`、`kotlin-stdlib`。
+
+## 0.2.2 更新
+
+`getSDKInfo` 返回 `apiLevel = 5`。新增 `QXContainerPlugin.getContainerInfo`、原生导航栏右侧按钮和首屏恢复提示。父页在 `openWebView` 传 `showReloadButton: false` 可关闭子容器的恢复提示。默认开启，用户点「重新打开」时发起新的 GET。接入示例见[三端协议](../QX_Hybrid_API_Level_2.md)。
+
+对应 tag `0.2.2`，AAR 的 SHA-256 为 `0b672207bebf51264461fe4de3e471f3722c57c64302d73b19ec6cc566b3245a`。
 
 ## 0.2.1 更新
 

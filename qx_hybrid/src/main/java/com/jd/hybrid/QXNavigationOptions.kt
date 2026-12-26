@@ -8,6 +8,7 @@ import org.json.JSONObject
 
 /** 仅新协议启用。先校验整个增量，失败时不改变当前页。 */
 internal data class QXNavigationOptions(
+    val rightButtons: List<QXRightButton> = emptyList(),
     val visible: Boolean = true,
     val title: String = "",
     val titleColor: String = "#191919",
@@ -34,9 +35,17 @@ internal data class QXNavigationOptions(
 
     fun merge(fields: JSONObject?): QXNavigationOptions? {
         if (fields == null || fields.length() == 0) return null
+        var buttons = rightButtons
         var bitmap = image
         for (key in fields.keys()) {
             val value = fields.get(key)
+            if (key == "rightButtons") {
+                val list = fields.optJSONArray(key) ?: return null
+                if (list.length() > 2) return null
+                buttons = (0 until list.length()).map { QXRightButton.parse(list.optJSONObject(it) ?: return null) ?: return null }
+                if (buttons.distinctBy { it.id }.size != buttons.size) return null
+                continue
+            }
             if ((key == "visible" || key == "backVisible") && value is Boolean) continue
             if (key == "backIconSize" || key == "backTextSize") {
                 val max = if (key == "backIconSize") 32 else 20
@@ -61,6 +70,7 @@ internal data class QXNavigationOptions(
             }
         }
         return copy(
+            rightButtons = buttons,
             visible = fields.optBoolean("visible", visible), title = fields.optString("title", title),
             titleColor = fields.optString("titleColor", titleColor),
             statusBarColor = fields.optString("statusBarColor", statusBarColor),
@@ -91,5 +101,44 @@ internal data class QXNavigationOptions(
         BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
         if (bounds.outMimeType != "image/png" || bounds.outWidth !in 1..128 || bounds.outHeight !in 1..128) return null
         return BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
+    }
+}
+
+internal data class QXRightButton(
+    val id: String, val icon: String, val style: QXNavigationOptions,
+    val enabled: Boolean, val loading: Boolean, val badge: String
+) {
+    companion object {
+        fun parse(raw: JSONObject): QXRightButton? {
+            val id = raw.opt("id") as? String ?: return null
+            if (!Regex("[A-Za-z0-9_-]{1,32}").matches(id)) return null
+            val fields = JSONObject().put("backVisible", false)
+            var icon = ""
+            for (key in raw.keys()) {
+                val value = raw.get(key)
+                when (key) {
+                    "id" -> Unit
+                    "text" -> fields.put("backText", value)
+                    "color" -> fields.put("backColor", value)
+                    "textSize" -> fields.put("backTextSize", value)
+                    "iconSize" -> fields.put("backIconSize", value)
+                    "visible" -> fields.put("visible", value)
+                    "enabled", "loading" -> if (value !is Boolean) return null
+                    "badge" -> if (value !is String || !Regex("dot|[0-9]{1,2}[+]?").matches(value)) return null
+                    "icon" -> {
+                        icon = value as? String ?: return null
+                        if (icon !in listOf("help", "more", "refresh")) {
+                            if (icon in listOf("arrow", "close", "none")) return null
+                            fields.put("backIcon", icon)
+                        }
+                    }
+                    else -> return null
+                }
+            }
+            val style = QXNavigationOptions().merge(fields) ?: return null
+            if (icon.isEmpty() && style.backText.isBlank()) return null
+            return QXRightButton(id, icon, style, raw.optBoolean("enabled", true),
+                raw.optBoolean("loading"), raw.optString("badge", ""))
+        }
     }
 }
