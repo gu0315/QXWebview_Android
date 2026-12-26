@@ -70,6 +70,7 @@ open class JDWebView : WebView, IBridgeWebView {
 
     private val jdBridgeInstaller: JDBridgeInstaller = JDBridgeInstaller()
     internal var pagePlugins: List<QXPagePlugin> = emptyList()
+    private var destroyed = false
 
     final override val view: View
         get() = this
@@ -118,6 +119,8 @@ open class JDWebView : WebView, IBridgeWebView {
     }
 
     override fun destroy() {
+        if (destroyed) return
+        destroyed = true
         jdBridgeInstaller.destroy()
         super.destroy()
     }
@@ -131,6 +134,8 @@ open class JDWebView : WebView, IBridgeWebView {
 
     override fun evaluateJavascript(script: String, resultCallback: ValueCallback<String>?) {
         runOnMain (Runnable {
+            // 下载、定位、蓝牙等结果可能在页面关闭后才返回。
+            if (destroyed) return@Runnable
             val wrapJs = getWrapJs(script)
             super.evaluateJavascript(wrapJs, resultCallback)
         })

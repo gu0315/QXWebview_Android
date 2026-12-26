@@ -15,6 +15,8 @@ import android.util.Log
 import android.view.Gravity
 import android.view.View
 import android.view.WindowInsetsController
+import android.view.WindowManager
+import android.view.inspector.WindowInspector
 import android.webkit.JsPromptResult
 import android.webkit.JsResult
 import android.webkit.WebChromeClient
@@ -92,6 +94,8 @@ open class QXWebViewActivity : AppCompatActivity() {
         private const val NAV_BAR_HEIGHT_DP = 48
         private const val STATUS_BAR_DEFAULT_DP = 24
         private const val INITIAL_LOADING_TIMEOUT_MS = 10000L
+        /** 关页后留给 H5 处理 pageDestroy 的时间 */
+        private const val WEB_VIEW_DESTROY_DELAY_MS = 1000L
 
         /** 是否显示加载失败、白屏和超时提示，默认 true。宿主直接打开页面时可传 false 关闭。 */
         const val EXTRA_SHOW_RELOAD = "qx_show_reload_button"
@@ -139,6 +143,8 @@ open class QXWebViewActivity : AppCompatActivity() {
     private var pendingFileChooserCallback: android.webkit.ValueCallback<Array<Uri>>? = null
     private var pendingGeolocationOrigin: String? = null
     private var pendingGeolocationCallback: android.webkit.GeolocationPermissions.Callback? = null
+    private var lastJsResult: JsResult? = null
+    private var hadFocusOnPause = true
 
     private lateinit var root: FrameLayout
     protected lateinit var webView: JDWebView
@@ -198,6 +204,7 @@ open class QXWebViewActivity : AppCompatActivity() {
     override fun onPause() {
         QXLifecyclePlugin.dispatchPageLifecycle(webView, "pageWillHide", "onPause")
         navigationClick++
+        hadFocusOnPause = hasWindowFocus()
         super.onPause()
     }
 
@@ -221,7 +228,27 @@ open class QXWebViewActivity : AppCompatActivity() {
         QXLifecyclePlugin.clear(webView)
         initialLoadingHandler.removeCallbacks(initialLoadingTimeoutRunnable)
         recovery.clear()
+        lastJsResult?.cancel()
+        val popupOpen = hasOpenPopup()
         super.onDestroy()
+        // 取色弹层的窗口会随页面一起关闭，之后再销毁网页会因重复关闭而闪退，仍交给系统回收。
+        if (popupOpen) return
+        // 不主动销毁的话，旧网页会继续运行到系统回收内存为止。宿主自行移走的网页由宿主管理。
+        initialLoadingHandler.postDelayed({
+            if (webView.parent === root) {
+                root.removeView(webView)
+                webView.destroy()
+            }
+        }, WEB_VIEW_DESTROY_DELAY_MS)
+    }
+
+    /** 本页是否还有没关的弹层窗口。Android 10 以下没有查询接口，只能按失去焦点判断。 */
+    private fun hasOpenPopup(): Boolean {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return !hadFocusOnPause
+        val token = window.attributes.token
+        return WindowInspector.getGlobalWindowViews().any {
+            it !== window.decorView && (it.layoutParams as? WindowManager.LayoutParams)?.token == token
+        }
     }
 
     private fun applyIntentConfig() {
@@ -351,6 +378,7 @@ open class QXWebViewActivity : AppCompatActivity() {
                 webView.pagePlugins.forEach { it.destroy() }
                 root.removeView(view)
                 view.destroy()
+                if (isDestroyed) return true
                 attachWebView()
                 updateLayout()
                 registeredHostBridgePlugin = QXBridgePluginRegister.registerAllPlugins(webView)
@@ -436,17 +464,17 @@ open class QXWebViewActivity : AppCompatActivity() {
         webView.webChromeClient = object : WebChromeClient() {
             override fun onJsAlert(view: WebView?, url: String?, message: String?, result: JsResult?): Boolean {
                 stopNavigationTimeout()
-                return this@QXWebViewActivity.onJsAlert(message, result)
+                return cancelIfClosing(result) || this@QXWebViewActivity.onJsAlert(message, result)
             }
 
             override fun onJsConfirm(view: WebView?, url: String?, message: String?, result: JsResult?): Boolean {
                 stopNavigationTimeout()
-                return this@QXWebViewActivity.onJsConfirm(message, result)
+                return cancelIfClosing(result) || this@QXWebViewActivity.onJsConfirm(message, result)
             }
 
             override fun onJsPrompt(view: WebView?, url: String?, message: String?, defaultValue: String?, result: JsPromptResult?): Boolean {
                 stopNavigationTimeout()
-                return this@QXWebViewActivity.onJsPrompt(message, defaultValue, result)
+                return cancelIfClosing(result) || this@QXWebViewActivity.onJsPrompt(message, defaultValue, result)
             }
 
             override fun onReceivedTitle(view: WebView?, title: String?) {
@@ -546,6 +574,14 @@ open class QXWebViewActivity : AppCompatActivity() {
     // endregion
 
     // region JS 对话框处理
+    /** 关页后弹窗没人能点，网页会一直等结果并卡住其他 H5 页面；页面销毁后再弹还会闪退。 */
+    private fun cancelIfClosing(result: JsResult?): Boolean {
+        lastJsResult = result
+        if (!isFinishing && !isDestroyed) return false
+        result?.cancel()
+        return true
+    }
+
     protected open fun onJsAlert(message: String?, result: JsResult?): Boolean {
         AlertDialog.Builder(this)
             .setTitle("提示")
