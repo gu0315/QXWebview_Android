@@ -486,23 +486,22 @@ class QXBasePlugin : IBridgePlugin {
             systemInfo.put("deviceModel", Build.MANUFACTURER)       // 设备厂商 例：Xiaomi、HUAWEI
             systemInfo.put("appPlatform", "android")
             systemInfo.put("OSVersion", Build.VERSION.RELEASE)
-            if (context == null) {
-                context = webView?.view?.context
-            }
+            // 只在本次调用内使用，不存到成员变量，避免插件持有页面
+            val context = this.context ?: webView?.view?.context
             if (context == null) {
                 callback?.onError(QXBridgeError.failure("获取设备信息失败"))
                 return
             }
             systemInfo.put("appPlatform", "android")
             systemInfo.put("OSVersion", Build.VERSION.RELEASE)
-            systemInfo.put("appVersion", DeviceUtils.getAppVersionName(context!!))
-            systemInfo.put("buildVersion", DeviceUtils.getAppVersionCode(context!!))
-            systemInfo.put("screenWidth", DeviceUtils.getScreenWidth(context!!))
-            systemInfo.put("screenHeight", DeviceUtils.getScreenHeight(context!!))
-            systemInfo.put("statusBarHeight", DeviceUtils.getStatusBarHeight(context!!))
-            systemInfo.put("navBarHeight", DeviceUtils.getNavBarHeight(context!!))
-            systemInfo.put("bottomSafeHeight", DeviceUtils.getBottomSafeHeight(context!!))
-            systemInfo.put("locale", DeviceUtils.getSystemLocale(context!!))
+            systemInfo.put("appVersion", DeviceUtils.getAppVersionName(context))
+            systemInfo.put("buildVersion", DeviceUtils.getAppVersionCode(context))
+            systemInfo.put("screenWidth", DeviceUtils.getScreenWidth(context))
+            systemInfo.put("screenHeight", DeviceUtils.getScreenHeight(context))
+            systemInfo.put("statusBarHeight", DeviceUtils.getStatusBarHeight(context))
+            systemInfo.put("navBarHeight", DeviceUtils.getNavBarHeight(context))
+            systemInfo.put("bottomSafeHeight", DeviceUtils.getBottomSafeHeight(context))
+            systemInfo.put("locale", DeviceUtils.getSystemLocale(context))
             systemInfo.put("timezone", DeviceUtils.getSystemTimeZone())
             callback?.onSuccess(systemInfo)
         } catch (e: Exception) {
@@ -752,7 +751,8 @@ class QXBasePlugin : IBridgePlugin {
         }
 
         // 1. 先获取上下文+判空，彻底杜绝文件路径为空的问题【核心修复】
-        val mContext = context ?: run {
+        // 用应用级上下文：下载可能在页面关闭后才完成，不能一直持有页面
+        val mContext = (context ?: webView?.view?.context)?.applicationContext ?: run {
             callback?.onSuccess(org.json.JSONObject().apply {
                 put("code", 500)
                 put("msg", "上下文为空，无法下载")
@@ -785,7 +785,7 @@ class QXBasePlugin : IBridgePlugin {
                             })
                             Log.e(TAG, "下载成功->" + urlStr)
                             if (isOpen) {
-                                openFileWithNoCrash(saveFile)
+                                openFileWithNoCrash(mContext, saveFile)
                             }
                         }
                     } else {
@@ -819,25 +819,25 @@ class QXBasePlugin : IBridgePlugin {
         }.start()
     }
 
-    private fun openFileWithNoCrash(file: File) {
-        val ctx = context ?: return
+    private fun openFileWithNoCrash(ctx: Context, file: File) {
         if (!file.exists() || file.length() <= 0) {
             return
         }
         val mimeType = getFileMimeType(file) ?: "*/*"
-        val uri = FileProvider.getUriForFile(
-            ctx,
-            ctx.packageName + ".fileprovider",
-            file
-        )
-        val intent = Intent(Intent.ACTION_VIEW).apply {
-            setDataAndType(uri, mimeType)
-            addFlags(
-                Intent.FLAG_GRANT_READ_URI_PERMISSION or
-                        Intent.FLAG_ACTIVITY_NEW_TASK
-            )
-        }
         try {
+            // 宿主没有配置 .fileprovider 时这里会抛异常，同样只记日志
+            val uri = FileProvider.getUriForFile(
+                ctx,
+                ctx.packageName + ".fileprovider",
+                file
+            )
+            val intent = Intent(Intent.ACTION_VIEW).apply {
+                setDataAndType(uri, mimeType)
+                addFlags(
+                    Intent.FLAG_GRANT_READ_URI_PERMISSION or
+                            Intent.FLAG_ACTIVITY_NEW_TASK
+                )
+            }
             ctx.startActivity(intent)
         } catch (e: Exception) {
             Log.e(TAG, "打开文件异常", e)
@@ -1007,7 +1007,7 @@ class QXBasePlugin : IBridgePlugin {
         val forResult = jsonObj.optBoolean("forResult", false)
 
         val activity = getActivityFromWebView(webView)
-        val launchContext: Context? = activity ?: context
+        val launchContext: Context? = activity ?: context ?: webView?.view?.context
         if (launchContext == null) {
             callback?.onError(QXBridgeError.notFound("获取上下文失败"))
             return
@@ -1100,7 +1100,7 @@ class QXBasePlugin : IBridgePlugin {
         val quality = jsonObj.optInt("quality", 80)
 
         val activity = getActivityFromWebView(webView)
-        val launchContext: Context? = activity ?: context
+        val launchContext: Context? = activity ?: context ?: webView?.view?.context
         if (launchContext == null) {
             callback?.onError(QXBridgeError.notFound("获取上下文失败"))
             return
@@ -1263,7 +1263,7 @@ class QXBasePlugin : IBridgePlugin {
         val queryObj = jsonObj.optJSONObject("query") ?: jsonObj.optJSONObject("params")
 
         val activity = getActivityFromWebView(webView)
-        val launchContext: Context? = activity ?: context
+        val launchContext: Context? = activity ?: context ?: webView?.view?.context
         if (launchContext == null) {
             callback?.onError(QXBridgeError.notFound("获取上下文失败"))
             return
