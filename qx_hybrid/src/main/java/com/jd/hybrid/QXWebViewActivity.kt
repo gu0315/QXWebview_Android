@@ -30,6 +30,11 @@ import android.widget.Toast
 import androidx.activity.OnBackPressedCallback
 import androidx.annotation.RequiresApi
 import androidx.appcompat.app.AppCompatActivity
+import androidx.appcompat.content.res.AppCompatResources
+import androidx.core.graphics.drawable.DrawableCompat
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowInsetsCompat
+import com.energy.qx_hybrid.R
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import com.jd.plugins.ClosureRegistry
@@ -39,6 +44,7 @@ import com.jd.plugins.QXHostBridgePlugin
 import com.jd.plugins.QXLifecyclePlugin
 import org.json.JSONArray
 import org.json.JSONObject
+import java.lang.ref.WeakReference
 import java.net.URISyntaxException
 
 
@@ -90,6 +96,7 @@ open class QXWebViewActivity : AppCompatActivity() {
         const val EXTRA_URL = "extra_url"
         const val EXTRA_IMMERSIVE = "extra_immersive"
         const val EXTRA_SHOW_NAV_BAR = "extra_show_nav_bar"
+        internal const val EXTRA_NAVIGATION = "qx_navigation"
         const val EXTRA_NAV_TITLE = "extra_nav_title"
 
         // region 网页能力开关(新增,默认 false = 原有行为;新宿主按需开启,需在打开容器前设置)
@@ -128,6 +135,16 @@ open class QXWebViewActivity : AppCompatActivity() {
 
     private var isImmersive = false
     private var isNavBarVisible = false
+    private var navigationClick = 0L
+    private var navigationTimeout: Runnable? = null
+    private var loadingIcon: String? = null
+    private var navigationOptions: QXNavigationOptions? = null
+    private var statusBackground: View? = null
+    private var statusInset: Int? = null
+    private var originalDarkText: Boolean? = null
+    private var originalStatusColor: Int? = null
+    internal var manualStatusText: Boolean? = null
+    internal var beforeManualStatusText: Boolean? = null
     private var navigationBarStyleOverride: NavigationBarStyle? = null
 
     /** 本页注册的 Host 桥插件，销毁时从全局表移除，避免多页面 delegate 与泄漏问题 */
@@ -157,6 +174,7 @@ open class QXWebViewActivity : AppCompatActivity() {
 
     override fun onPause() {
         QXLifecyclePlugin.dispatchPageLifecycle(webView, "pageWillHide", "onPause")
+        navigationClick++
         super.onPause()
     }
 
@@ -189,6 +207,9 @@ open class QXWebViewActivity : AppCompatActivity() {
         setImmersiveStatusBar(immersiveMode, lightStatusBar = true)
         setNavBarVisible(showNav)
         intent.getStringExtra(EXTRA_NAV_TITLE)?.let { setNavBarTitle(it) }
+        intent.getStringExtra(EXTRA_NAVIGATION)?.let { raw ->
+            configureNavigation(runCatching { JSONObject(raw) }.getOrNull())
+        }
         intent.getStringExtra(EXTRA_URL)?.let { loadUrl(it) }
     }
 
@@ -246,6 +267,7 @@ open class QXWebViewActivity : AppCompatActivity() {
 
             override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
                 super.onPageStarted(view, url, favicon)
+                navigationClick++
                 webView.resetPageCapabilities()
                 showInitialLoading()
             }
@@ -336,14 +358,17 @@ open class QXWebViewActivity : AppCompatActivity() {
     private fun setupWebChromeClient() {
         webView.webChromeClient = object : WebChromeClient() {
             override fun onJsAlert(view: WebView?, url: String?, message: String?, result: JsResult?): Boolean {
+                stopNavigationTimeout()
                 return this@QXWebViewActivity.onJsAlert(message, result)
             }
 
             override fun onJsConfirm(view: WebView?, url: String?, message: String?, result: JsResult?): Boolean {
+                stopNavigationTimeout()
                 return this@QXWebViewActivity.onJsConfirm(message, result)
             }
 
             override fun onJsPrompt(view: WebView?, url: String?, message: String?, defaultValue: String?, result: JsPromptResult?): Boolean {
+                stopNavigationTimeout()
                 return this@QXWebViewActivity.onJsPrompt(message, defaultValue, result)
             }
 
@@ -531,6 +556,7 @@ open class QXWebViewActivity : AppCompatActivity() {
             bringToFront()
         }
         navBar.bringToFront()
+        statusBackground?.bringToFront()
         initialLoadingHandler.postDelayed(initialLoadingTimeoutRunnable, INITIAL_LOADING_TIMEOUT_MS)
     }
 
@@ -573,14 +599,156 @@ open class QXWebViewActivity : AppCompatActivity() {
         applyNavigationBarStyle(resolveNavigationBarStyle())
     }
 
+    internal fun configureNavigation(fields: JSONObject?): Boolean {
+        val config = (navigationOptions ?: QXNavigationOptions()).merge(fields) ?: return false
+        if (navigationOptions == null) {
+            originalDarkText = beforeManualStatusText ?:
+                WindowCompat.getInsetsController(window, window.decorView).isAppearanceLightStatusBars
+            if (Build.VERSION.SDK_INT >= 21) originalStatusColor = window.statusBarColor
+        }
+        navigationOptions = config
+        navBar.setBackgroundColor(Color.parseColor(config.backgroundColor))
+        titleView.text = config.title
+        titleView.setTextColor(Color.parseColor(config.titleColor))
+        titleView.setSingleLine()
+        titleView.ellipsize = android.text.TextUtils.TruncateAt.END
+        titleView.gravity = Gravity.CENTER
+        showBackButton(config)
+        backBtn.setOnClickListener {
+            if (isFinishing || isDestroyed) return@setOnClickListener
+            when (config.backAction) {
+                "close" -> finish()
+                "custom" -> dispatchNavigationBack()
+                else -> onBackPressedDispatcher.onBackPressed()
+            }
+        }
+        setNavBarVisible(config.visible)
+        loadBackIcon(config)
+        return true
+    }
+
+    // 下载期间先显示默认箭头。完成时只换图标，不影响正在处理的点击。
+    private fun loadBackIcon(config: QXNavigationOptions) {
+        val url = config.pendingIcon
+        if (url == null || url == loadingIcon) return
+        loadingIcon = url
+        val page = WeakReference(this)
+        QXNavigationIcon.load(url) { icon -> page.get()?.finishBackIcon(url, icon) }
+    }
+
+    private fun finishBackIcon(url: String, icon: Bitmap?) {
+        if (loadingIcon == url) loadingIcon = null
+        val config = navigationOptions
+        if (icon == null || config?.pendingIcon != url || isFinishing || isDestroyed) return
+        navigationOptions = config.copy(image = icon).also { showBackButton(it) }
+    }
+
+    private fun showBackButton(config: QXNavigationOptions) {
+        backBtn.visibility = if (config.backVisible) View.VISIBLE else View.GONE
+        val size = dp2px(config.backIconSize.toFloat())
+        val icon = config.image?.let {
+            android.graphics.drawable.BitmapDrawable(resources, it).apply {
+                val scale = size.toFloat() / maxOf(it.width, it.height)
+                setBounds(0, 0, maxOf(1, (it.width * scale).toInt()), maxOf(1, (it.height * scale).toInt()))
+            }
+        } ?: if (config.backIcon == "none") null else {
+            val res = if (config.backIcon == "close") R.drawable.qx_nav_close else R.drawable.qx_nav_arrow
+            AppCompatResources.getDrawable(this, res)?.let {
+                DrawableCompat.wrap(it).mutate().apply {
+                    DrawableCompat.setTint(this, Color.parseColor(config.backColor))
+                    setBounds(0, 0, size, size)
+                }
+            }
+        }
+        backBtn.textSize = config.backTextSize.toFloat()
+        backBtn.text = config.backText
+        val padding = dp2px(12f)
+        backBtn.setPaddingRelative(padding, 0, padding, 0)
+        backBtn.compoundDrawablePadding = if (icon != null && config.backText.isNotEmpty()) dp2px(4f) else 0
+        backBtn.setCompoundDrawablesRelative(icon, null, null, null)
+        backBtn.contentDescription = config.backText.ifBlank { if (config.backAction == "close") "关闭" else "返回" }
+        backBtn.setTextColor(Color.parseColor(config.backColor))
+        backBtn.setSingleLine()
+        backBtn.ellipsize = android.text.TextUtils.TruncateAt.END
+        val side = if (!config.backVisible) dp2px(12f) else
+            (kotlin.math.ceil(backBtn.paint.measureText(config.backText)).toInt() + padding * 2 +
+                backBtn.compoundDrawablePadding + (icon?.bounds?.width() ?: 0))
+            .coerceIn(dp2px(48f), dp2px(108f))
+        backBtn.layoutParams = backBtn.layoutParams.apply { width = side }
+        titleView.layoutParams = (titleView.layoutParams as RelativeLayout.LayoutParams).apply {
+            width = RelativeLayout.LayoutParams.MATCH_PARENT
+            setMargins(side, 0, side, 0)
+        }
+    }
+
+    // 只对本次按钮点击生效。同步 preventDefault 允许 H5 自行弹窗，未监听则正常返回。
+    private fun dispatchNavigationBack() {
+        stopNavigationTimeout()
+        val id = ++navigationClick
+        val finishClick = { proceed: Boolean ->
+            if (navigationClick == id && !isFinishing && !isDestroyed) {
+                navigationClick++
+                if (proceed) onBackPressedDispatcher.onBackPressed()
+            }
+        }
+        val timeout = Runnable { finishClick(true) }
+        navigationTimeout = timeout
+        backBtn.postDelayed(timeout, 1000)
+        webView.evaluateJavascript("window.dispatchEvent(new CustomEvent('qxNavigationBack',{cancelable:true}))") {
+            finishClick(it != "false")
+        }
+    }
+
+    // 网页弹出 alert、confirm、prompt 说明仍在处理本次点击，改为等用户操作完再决定是否返回。
+    private fun stopNavigationTimeout() {
+        navigationTimeout?.let { backBtn.removeCallbacks(it) }
+        navigationTimeout = null
+    }
+
+    // 沉浸式下由本页绘制安全区背景，系统时间和信号图标仍由系统绘制。
+    internal fun updateNavigationStatus() {
+        val options = navigationOptions ?: return
+        val active = isNavBarVisible
+        if (active && isImmersive && statusBackground == null) {
+            val background = View(this)
+            statusBackground = background
+            ViewCompat.setOnApplyWindowInsetsListener(background) { _, insets ->
+                val top = insets.getInsets(WindowInsetsCompat.Type.statusBars() or
+                    WindowInsetsCompat.Type.displayCutout()).top
+                if (statusInset != top) {
+                    statusInset = top
+                    updateLayout()
+                }
+                insets
+            }
+            root.addView(background, FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, 0))
+            ViewCompat.requestApplyInsets(background)
+        }
+        statusBackground?.apply {
+            visibility = if (active && isImmersive) View.VISIBLE else View.GONE
+            setBackgroundColor(options.resolvedStatusColor)
+            bringToFront()
+        }
+        if (Build.VERSION.SDK_INT >= 21 && !isImmersive) {
+            window.statusBarColor = if (active) options.resolvedStatusColor else originalStatusColor ?: Color.TRANSPARENT
+        }
+        val dark = manualStatusText ?: if (active) options.darkStatusText else originalDarkText ?: true
+        WindowCompat.getInsetsController(window, window.decorView).isAppearanceLightStatusBars = dark
+    }
+
     private fun updateLayout() {
+        val top = if (!isImmersive) 0 else statusInset ?: getStatusBarHeight()
+        statusBackground?.let { bg ->
+            if (bg.layoutParams.height != top) bg.layoutParams = bg.layoutParams.apply { height = top }
+        }
         (navBar.layoutParams as FrameLayout.LayoutParams).apply {
-            topMargin = if (isImmersive) getStatusBarHeight() else 0
+            topMargin = top
             navBar.layoutParams = this
         }
 
         (webView.layoutParams as FrameLayout.LayoutParams).apply {
-            topMargin = if (isNavBarVisible) dp2px(NAV_BAR_HEIGHT_DP.toFloat()) else 0
+            val inset = if (navigationOptions != null) top else 0
+            topMargin = if (isNavBarVisible) dp2px(NAV_BAR_HEIGHT_DP.toFloat()) + inset else 0
             webView.layoutParams = this
         }
         navBar.bringToFront()
@@ -589,6 +757,7 @@ open class QXWebViewActivity : AppCompatActivity() {
     protected fun setNavBarVisible(visible: Boolean) {
         isNavBarVisible = visible
         navBar.visibility = if (visible) View.VISIBLE else View.GONE
+        updateNavigationStatus()
         updateLayout()
     }
 
@@ -624,6 +793,7 @@ open class QXWebViewActivity : AppCompatActivity() {
                 if (enable) Color.TRANSPARENT else resolvedStyle.backgroundColor
         }
         applyStatusBarAppearance(resolvedStyle, fallbackLightStatusBar = lightStatusBar)
+        updateNavigationStatus()
         updateLayout()
     }
 

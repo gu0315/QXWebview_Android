@@ -58,7 +58,8 @@ class QXBasePlugin : IBridgePlugin {
          */
         // 2 = 网络状态、权限管理、应用前后台、系统交互和独立蓝牙开关监听。
         // 3 = 屏幕亮度、震动、联系人选择、图片分享和容器能力。
-        private const val API_LEVEL = 3
+        // 4 = 可配置原生导航栏与当前历史项替换。
+        private const val API_LEVEL = 4
 
         internal fun supportsPageAction(name: String, action: String?): Boolean =
             action != null && SUPPORTED_ACTIONS[name]?.contains(action) == true
@@ -73,7 +74,7 @@ class QXBasePlugin : IBridgePlugin {
                 "setScreenBrightness", "vibrate", "shareImage", "chooseContact",
             ),
             "QXContainerPlugin" to listOf(
-                "canGoBack", "setStatusBarStyle", "hideKeyboard", "subscribeKeyboardHeight", "unsubscribeKeyboardHeight",
+                "setNavigationBar", "replaceWebView", "canGoBack", "setStatusBarStyle", "hideKeyboard", "subscribeKeyboardHeight", "unsubscribeKeyboardHeight",
             ),
             "QXBluetoothStatePlugin" to listOf("subscribeBluetoothAdapterState", "unsubscribeBluetoothAdapterState"),
             "QXBasePlugin" to listOf(
@@ -992,6 +993,11 @@ class QXBasePlugin : IBridgePlugin {
         } else {
             null
         }
+        val navigation = jsonObj.optJSONObject("navigationBar")
+        if (jsonObj.has("navigationBar") && com.jd.hybrid.QXNavigationOptions().merge(navigation) == null) {
+            callback?.onError(QXBridgeError.invalidParams("navigationBar 参数无效"))
+            return
+        }
         val navTitle = jsonObj.optString("navTitle").takeIf { it.isNotBlank() }
         // forResult=true 时挂起本次 callback，等待新页面 closeWithResult 或被返回时回传
         val forResult = jsonObj.optBoolean("forResult", false)
@@ -1006,6 +1012,7 @@ class QXBasePlugin : IBridgePlugin {
         val pageId = java.util.UUID.randomUUID().toString()
         val intent = Intent(launchContext, QXWebViewActivity::class.java).apply {
             putExtra(QXWebViewActivity.EXTRA_URL, finalUrl)
+            navigation?.let { putExtra(QXWebViewActivity.EXTRA_NAVIGATION, it.toString()) }
             if (forResult) {
                 putExtra(PageResultCenter.EXTRA_PAGE_ID, pageId)
             }
