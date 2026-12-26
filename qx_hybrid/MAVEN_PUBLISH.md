@@ -100,7 +100,9 @@ implementation 'com.energy.sdk:qx-hybrid:0.2.2'
 
 `getSDKInfo` 返回 `apiLevel = 5`。新增 `QXContainerPlugin.getContainerInfo`、原生导航栏右侧按钮和首屏恢复提示。父页在 `openWebView` 传 `showReloadButton: false` 可关闭子容器的恢复提示。默认开启，用户点「重新打开」时发起新的 GET。接入示例见[三端协议](../QX_Hybrid_API_Level_2.md)。
 
-对应 tag `0.2.2`，AAR 的 SHA-256 为 `0b672207bebf51264461fe4de3e471f3722c57c64302d73b19ec6cc566b3245a`。
+0.2.2 于 2026-12-26 以同一版本号重新发布，修复恢复提示误报、遮挡页面底部按钮和加载层不撤下的问题，网页进程退出后改为自动重新打开。之前取过 0.2.2 的工程请执行 `./gradlew --refresh-dependencies`，否则仍会使用旧包。需要旧包时，可将仓库地址末尾的 `main` 替换成 `f3f52269d2bb20a42f3c898f54fb5327035f36a6`。
+
+对应 tag `0.2.2`，AAR 的 SHA-256 为 `e8bccfc61f4808931b32364ebe3dd3571d426f825f9260da2a929cdbf91bc80c`。
 
 ## 0.2.1 更新
 

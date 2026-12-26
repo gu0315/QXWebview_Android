@@ -93,7 +93,8 @@ open class QXWebViewActivity : AppCompatActivity() {
         private const val STATUS_BAR_DEFAULT_DP = 24
         private const val INITIAL_LOADING_TIMEOUT_MS = 10000L
 
-        internal const val EXTRA_SHOW_RELOAD = "qx_show_reload_button"
+        /** 是否显示加载失败、白屏和超时提示，默认 true。宿主直接打开页面时可传 false 关闭。 */
+        const val EXTRA_SHOW_RELOAD = "qx_show_reload_button"
         internal const val EXTRA_CHILD = "qx_child"
         const val EXTRA_URL = "extra_url"
         const val EXTRA_IMMERSIVE = "extra_immersive"
@@ -191,6 +192,7 @@ open class QXWebViewActivity : AppCompatActivity() {
     override fun onResume() {
         super.onResume()
         QXLifecyclePlugin.dispatchPageLifecycle(webView, "pageShow", "onResume")
+        recovery.resumed()
     }
 
     override fun onPause() {
@@ -310,7 +312,8 @@ open class QXWebViewActivity : AppCompatActivity() {
 
             override fun onPageFinished(view: WebView?, url: String?) {
                 super.onPageFinished(view, url)
-                if (view === webView && recovery.matches(url)) hideInitialLoading()
+                // 加载中 H5 可能已用 replaceState 改了地址，不能按地址判断是否撤下加载层。
+                if (view === webView) hideInitialLoading()
             }
 
             @RequiresApi(23)
@@ -351,7 +354,7 @@ open class QXWebViewActivity : AppCompatActivity() {
                 attachWebView()
                 updateLayout()
                 registeredHostBridgePlugin = QXBridgePluginRegister.registerAllPlugins(webView)
-                recovery.rendererGone()
+                recovery.rendererGone(lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.STARTED))
                 return true
             }
         }
@@ -634,8 +637,9 @@ open class QXWebViewActivity : AppCompatActivity() {
         initialLoadingHandler.postDelayed(initialLoadingTimeoutRunnable, INITIAL_LOADING_TIMEOUT_MS)
     }
 
+    /** 由 H5 调用，桥方法不在主线程执行。 */
     internal fun firstRendered() {
-        recovery.ready()
+        runOnUiThread { if (!isDestroyed) recovery.ready() }
     }
 
     fun hideInitialLoading() {
