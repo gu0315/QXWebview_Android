@@ -84,7 +84,7 @@ dependencyResolutionManagement {
 在 app 模块的 `build.gradle`:
 
 ```gradle
-implementation 'com.energy.sdk:qx-hybrid:0.2.0'
+implementation 'com.energy.sdk:qx-hybrid:0.2.1'
 ```
 
 0.1.19 起，`com.jd.hybrid.QXWebViewActivity` 默认设为竖屏。宿主其他 Activity 的方向不变，H5 无需调用新协议。固定依赖 0.1.18 或更早版本的应用保持原有行为。使用动态版本的应用可能在重新构建时自动升级。
@@ -95,6 +95,12 @@ implementation 'com.energy.sdk:qx-hybrid:0.2.0'
 `androidx.core:core-ktx`、`androidx.webkit:webkit`、`androidx.exifinterface`、
 `com.google.zxing:core`、`com.journeyapps:zxing-android-embedded`、
 `com.github.aicareles:Android-BLE`、`com.google.code.gson:gson`、`kotlin-stdlib`。
+
+## 0.2.1 更新
+
+`getSDKInfo` 返回 `apiLevel = 4`。`QXContainerPlugin` 新增 `setNavigationBar` 和 `replaceWebView`，`openWebView` 新增可选参数 `navigationBar`。可以设置标题、返回按钮的图标（内置、base64、图片地址）、文字和颜色，以及状态栏颜色。`backAction` 为 `custom` 时由 H5 决定是否返回。不传新参数的页面行为不变，新增能力不需要宿主申请权限。
+
+对应 tag `0.2.1`，AAR 的 SHA-256 为 `ba6a4276969e1d839cac1ffa4bbb0e861ad6c0e0f797c066a934914e0203bd44`。
 
 ## 0.2.0 更新
 
